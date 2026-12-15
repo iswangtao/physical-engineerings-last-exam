@@ -13,14 +13,11 @@
 # limitations under the License.
 
 name: ple-build-agent
-model_api: openai-compatible/Qwen3-14B-AWQ
+model_api: gemini/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
-model_base_url: https://llm.example.org/v1
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# gpt-oss 120B's context window is 131,072 tokens: compact the prompt at 90,000, which leaves room for the default
-# 32,000-token reply (raise it for a model with a larger window)
 env:
-  COMPACT_AT_TOKENS: "24000"
-  MAX_OUTPUT_TOKENS: "8000"
+  COMPACT_AT_TOKENS: "150000"
+  MAX_OUTPUT_TOKENS: "32000"
