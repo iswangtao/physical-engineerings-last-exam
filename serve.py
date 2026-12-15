@@ -134,6 +134,7 @@ starts in {workdir}), read_file, write_file and edit_file. The container has no 
 
 How to work:
 - Read the whole task, then look at the files you were given before choosing an approach.
+- Paths are absolute inside the container (for example /filesystem/...). Relative tool paths are resolved from {workdir}; never prepend the working directory name twice.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
@@ -884,7 +885,25 @@ class Agent:
               ),
           })
           continue
-        if visible(reply.text) or nudges >= 2:
+        if visible(reply.text):
+          # A weak model often replies with a plan ("I will now ...") without
+          # calling a tool, which would otherwise end the whole task early.
+          # Give it one explicit chance to keep working; a second text-only
+          # reply is accepted as the final summary.
+          if getattr(self, "text_nudges", 0) < 1:
+            self.text_nudges = getattr(self, "text_nudges", 0) + 1
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "You replied without calling a tool, which ends the task."
+                    " If any deliverable is missing, empty or unverified, do"
+                    " not stop: call a tool now and continue working."
+                    " Otherwise reply again with your final summary."
+                ),
+            })
+            continue
+          return text or self.session.final_message
+        if nudges >= 2:
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -896,6 +915,7 @@ class Agent:
         })
         continue
       nudges, head = 0, ""
+      self.text_nudges = 0
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
@@ -1545,17 +1565,24 @@ class Agent:
   def path(self, path: str) -> str:
     """Resolves `path` relative to `self.session.workdir` if not absolute.
 
+    A relative path that starts with the workdir's own basename (for example
+    `filesystem/project/file` while workdir is `/filesystem`) is treated as
+    already rooted at the workdir, so weak tool-calling models that echo the
+    workdir name do not produce `/filesystem/filesystem/...`.
+
     Args:
       path: Absolute or workdir-relative file path.
 
     Returns:
       The resolved container path string.
     """
-    return (
-        path
-        if path.startswith("/")
-        else posixpath.join(self.session.workdir, path)
-    )
+    if path.startswith("/"):
+      return path
+    workdir = self.session.workdir.rstrip("/") or "/"
+    base = posixpath.basename(workdir)
+    if base and (path == base or path.startswith(base + "/")):
+      path = path[len(base):].lstrip("/") or "."
+    return posixpath.join(workdir, path)
 
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     """Executes `command` with bash in the task container.
