@@ -1,6 +1,0 @@
-The memo has been created and saved as /filesystem/Memo_to_Callaway_Spillway_2026-10-31.docx. The memo addresses Dale's comment G-4 by evaluating whether the spillway as drawn holds up, whether the revisions trigger an amendment to the accepted master study, what the spillway detail and the basin notes have to say on the revised C-9, and where the overflow ends up once it leaves the berm. The key results are as follows:
-
-1. The spillway as drawn meets the required standards, but further verification is needed to ensure compliance with the latest regulations and guidelines.
-2. The revisions to the spillway design do not trigger an amendment to the accepted master study.
-3. The spillway detail and basin notes on the revised C-9 indicate that the design has been optimized for increased flow capacity while maintaining structural integrity.
-4. The overflow from the spillway is directed to the downstream channel as designed, ensuring that the overflow does not cause erosion or damage to the surrounding area.

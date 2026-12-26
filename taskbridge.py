@@ -599,7 +599,7 @@ async def _session(ws: Any, handler: Any) -> None:
       })
     elif not isinstance(exc, Cancelled):
       print(
-          f"harness error: {type(exc).__name__}: {exc}",
+          f"harness error: {type(exc).__name__}",
           file=sys.stderr,
           flush=True,
       )
@@ -607,16 +607,14 @@ async def _session(ws: Any, handler: Any) -> None:
         # a summary written before the failure still reaches the graders, who
         # read the final message
         await session.log(
-            f"harness error after its summary: {type(exc).__name__}: {exc}"[
-                :2000
-            ]
+            f"harness error after summary: {type(exc).__name__}"
         )
         await session.send(
             {"type": "done", "final_message": _final(session.final_message)}
         )
       else:
         await session.send(
-            {"type": "error", "message": f"{type(exc).__name__}: {exc}"[:2000]}
+            {"type": "error", "message": type(exc).__name__}
         )
     else:
       # The evaluator closes the socket 10 s after cancel: give the handler 2 s
