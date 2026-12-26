@@ -17,6 +17,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 8. Some briefs give both a project directory and an absolute delivery path inside it. When the opening statement identifies a single nested directory and the physical path agrees, file tools resolve relative names there. Each shell command starts there too. Absolute paths stay unchanged. If the directory later becomes unavailable, the shell stops before running the command.
 
+9. For an explicit project directory with a fixed list of files at the ZIP root, `pack_delivery` takes one relative source directory. Use `.` for files at the project root. It copies the listed files, reopens the new archive to compare bytes and runs the delivery check. Refresh it after changing any source file. A failed structural check can still leave the newly assembled archive in place. The tool refuses empty or missing sources, links and incompatible existing ZIP layouts. It does not resolve alternate filenames, decide which design to submit or supply missing content.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

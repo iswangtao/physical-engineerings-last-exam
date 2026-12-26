@@ -1,0 +1,112 @@
+"""Create or refresh a flat ZIP from the named project files."""
+import inspect
+import re
+import shlex
+
+
+def valid_path(value):
+  return (isinstance(value, str) and 0 < len(value) <= 512 and
+          all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_ +().-]{0,119}", part)
+              and not part.endswith((" ", ".")) for part in value.split("/")))
+
+
+def validate(target, names, source):
+  if (not valid_path(target) or not target.lower().endswith(".zip")
+      or source != "." and not valid_path(source)):
+    raise ValueError("use a project-relative source directory and ZIP path")
+  if (not isinstance(names, list) or not 1 <= len(names) <= 32
+      or any(not valid_path(n) or "/" in n or n.lower().endswith((".zip", ".pem", ".key", ".env"))
+             for n in names) or len(set(n.casefold() for n in names)) != len(names)):
+    raise ValueError("use distinct filenames at the archive root")
+
+
+def build(target, names, source):
+  import os
+  import secrets
+  import stat
+  import zipfile
+
+  limit = 32 << 20
+  flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+
+  def directory(path, create=False):
+    fd = os.open(".", flags | os.O_DIRECTORY)
+    try:
+      for part in path.split("/") if path and path != "." else []:
+        if create:
+          try:
+            os.mkdir(part, mode=0o755, dir_fd=fd)
+          except FileExistsError:
+            pass
+        child = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+        os.close(fd)
+        fd = child
+      return fd
+    except BaseException:
+      os.close(fd)
+      raise
+
+  def regular(folder, name):
+    st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+      raise ValueError("expected a single regular file up to 32 MiB: " + name)
+    fd = os.open(name, flags, dir_fd=folder)
+    if not os.path.samestat(st, os.fstat(fd)):
+      os.close(fd)
+      raise ValueError("file changed during read")
+    return os.fdopen(fd, "rb")
+
+  src = directory(source)
+  files = {}
+  try:
+    remaining = limit
+    for name in names:
+      with regular(src, name) as f:
+        data = f.read(remaining + 1)
+        if len(data) > remaining or not data.strip():
+          raise ValueError("empty member or package over 32 MiB: " + name)
+        remaining -= len(data)
+        files[name] = data
+  finally:
+    os.close(src)
+
+  parent, _, leaf = target.rpartition("/")
+  dest = directory(parent, create=True)
+  tmp = ".pack-" + secrets.token_hex(12)
+  try:
+    try:
+      old = regular(dest, leaf)
+    except FileNotFoundError:
+      old = None
+    if old is not None:
+      with old, zipfile.ZipFile(old) as z:
+        if (len(z.infolist()) != len(names) or set(z.namelist()) != set(names)
+            or sum(m.file_size for m in z.infolist()) > limit
+            or any(stat.S_ISLNK(m.external_attr >> 16) for m in z.infolist()) or z.testzip()):
+          raise ValueError("existing package differs in layout or integrity, inspect it before replacing")
+    fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dest)
+    try:
+      with os.fdopen(fd, "w+b") as output:
+        with zipfile.ZipFile(output, "w") as z:
+          for name in sorted(files):
+            z.writestr(zipfile.ZipInfo(name), files[name], compress_type=zipfile.ZIP_DEFLATED)
+        output.flush()
+        output.seek(0)
+        with zipfile.ZipFile(output) as check:
+          if check.namelist() != sorted(files) or any(check.read(n) != files[n] for n in names):
+            raise ValueError("package verification failed")
+      os.replace(tmp, leaf, src_dir_fd=dest, dst_dir_fd=dest)
+    finally:
+      try:
+        os.unlink(tmp, dir_fd=dest)
+      except FileNotFoundError:
+        pass
+  finally:
+    os.close(dest)
+  print("Packed and reopened", len(names), "files at", target)
+
+
+def command(target, names, source):
+  validate(target, names, source)
+  code = inspect.getsource(build) + f"\nbuild({target!r}, {names!r}, {source!r})\n"
+  return "python3 -IBS -c " + shlex.quote(code)

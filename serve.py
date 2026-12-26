@@ -46,6 +46,7 @@ import archive_plan
 import deliverables
 import geometry
 import handoff
+import packing
 import reconcile
 import record_reader
 import source_preview
@@ -307,6 +308,13 @@ TABLE_TOOL = tool(
     'Optional ZIP member, sheet, header row (1-based). Sum one column or products of two, '
     'omit values for counts. Use plain decimals in common units. Check formula caches. Default absolute tolerance 0.',
     ["tables"], tables={"type": "array", "items": _TABLE}, tolerance={"type":"number"},
+)
+PACK_TOOL = tool(
+    "pack_delivery",
+    "Create the requested ZIP from every listed member in one project directory. "
+    "Refresh an existing ZIP with the same names after edits, then inspect it. "
+    "Use only when the checklist is complete. Replaces the member contents.",
+    ["source"], source={"type":"string", "description":"Relative directory, e.g. . or output"},
 )
 MCP_TOOLS = [
     tool(
@@ -906,6 +914,7 @@ class Agent:
     self.drawings = workflow.Drawings()
     self.failures = workflow.Attempts()
     self.repeat_command = workflow.RepeatCommand()
+    self.package = None
     self.workdir = session.workdir
     self.paths = workflow.output_paths(session.instruction, session.workdir)
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
@@ -941,6 +950,16 @@ class Agent:
     self.workdir = root
     self.plans = {posixpath.normpath(self.path(p)): self.plans[key]
                   for p, key in old.items() if key in self.plans}
+    if len(self.plans) == 1 and len(self.paths) == 1 and len(self.tools) < MAX_TOOLS:
+      path, plan = next(iter(self.plans.items()))
+      if plan.get("required") and not plan.get("advisory"):
+        target = posixpath.relpath(path, root)
+        try:
+          packing.validate(target, plan["required"], ".")
+        except ValueError:
+          return
+        self.package = (target, plan["required"])
+        self.tools.append(PACK_TOOL)
 
   async def open_project(self) -> None:
     """Give the solver a first source and distinguish starters from new work."""
@@ -1039,6 +1058,11 @@ class Agent:
           "\n\nEach bash command starts in " + self.workdir + ". File tools use the same "
           "directory. Do not cd into the project again. Use real calculations and native "
           "file formats. Never create empty files or put text under a binary extension."
+      )
+    if self.package:
+      self.messages[1]["content"] += (
+          "\nUse pack_delivery after writing all checklist files and again after each repair. "
+          "Editing a source file leaves the archived copy unchanged. Never redirect text to the ZIP."
       )
     for path, plan in self.plans.items():
       if plan.get("required") or plan.get("advisory"):
@@ -1826,7 +1850,7 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log("tool: " + (name if name in {
-        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL]} else "MCP"))
+        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, PACK_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1843,6 +1867,7 @@ class Agent:
           "check_geometry": self.check_geometry,
           "check_tables": self.check_tables,
           "check_delivery": self.check_delivery,
+          "pack_delivery": self.pack_delivery,
           "view_image": self.view_image,
           "bash": self.bash,
           "read_file": self.read_file,
@@ -1923,12 +1948,26 @@ class Agent:
     command = record_reader.build_command(self.path(path), query, start, limit)
     return await self.bash(command, timeout_sec=25)
 
+  async def pack_delivery(self, source: str) -> str:
+    """Refresh the declared archive only on an explicit request."""
+    if not self.package:
+      return "error: no fixed package plan for this project"
+    result = await self.bash(packing.command(*self.package, source), timeout_sec=30)
+    if not result.startswith("exit code 0\n"):
+      return result
+    return await self.check_delivery(self.paths)
+
   async def check_delivery(self, paths: list[str]) -> str:
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 12
         or not all(isinstance(p, str) and 0 < len(p) <= 1024 for p in paths)):
       raise ValueError("provide 1 to 12 file paths")
     command = deliverables.build_command([self.path(p) for p in paths], self.originals, self.plans)
-    return await self.bash(command, timeout_sec=25)
+    result = await self.bash(command, timeout_sec=25)
+    if (self.package and result.startswith("exit code 1\nCHECK FAILED\n")
+        and any(posixpath.normpath(self.path(p)) in self.plans for p in paths)):
+      result += ("\nAfter fixing the source files use pack_delivery to rebuild and check the ZIP. "
+                 "A repeated check reads the old copy until you repack.")
+    return result
 
   async def check_geometry(self, path: str) -> str:
     return await self.bash(geometry.build_command(self.path(path)), timeout_sec=20)
