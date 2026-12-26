@@ -136,18 +136,50 @@ def inspect_deliverables(paths, originals=None, plans=None):
     rows = bad = 0
     width = None
     fields = (contract or {}).get("fields", [])
-    positions, violations = [], []
+    mode = (contract or {}).get("header_rule", "")
+
+    def canonical(name):
+      if not mode:
+        return name
+      key = name.casefold()
+      if mode.endswith("+units"):
+        key = re.sub(r"\s*\[[^\[\]]{1,40}\]\s*$", "", key)
+      if mode.startswith("punctuation"):
+        key = re.sub(r"[\W_]+", "", key)
+      elif mode.startswith("separator"):
+        key = re.sub(r"[ _-]+", "_", key)
+      return key
+
+    if len(set(map(canonical, fields))) < len(fields):
+      mode = ""
+    def allowed(cell, rule):
+      if rule["fold"]:
+        key = re.sub(r"[\W_]+", "", cell.casefold())
+        return any(key == re.sub(r"[\W_]+", "", option.casefold()) for option in rule["options"])
+      for option in rule["options"]:
+        prefix, tag, _ = option.partition("<")
+        if tag and prefix.endswith(":"):
+          if cell.startswith(prefix) and cell[len(prefix):].strip():
+            return True
+        elif cell == option:
+          return True
+      return False
+
+    positions, choices, violations = [], [], []
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
     for row in reader:
       if not any(cell.strip() for cell in row):
         continue
       if not rows and fields:
-        missing = [name for name in fields if name not in row]
-        repeated = [name for name in fields if row.count(name) > 1]
+        headers = list(map(canonical, row))
+        missing = [name for name in fields if canonical(name) not in headers]
+        repeated = [name for name in fields if headers.count(canonical(name)) > 1]
         if missing or repeated:
           raise ValueError(f"headers from brief missing={short(missing, 380)} repeated={short(repeated)}")
         for field, label, value, other in contract.get("markers", []):
-          positions.append((row.index(field), field, label, value, other))
+          positions.append((headers.index(canonical(field)), field, label, value, other))
+        for field, rule in contract.get("choices", {}).items():
+          choices.append((headers.index(canonical(field)), field, rule))
       elif fields and len(violations) < 5:
         if len(row) != width:
           violations.append(f"line {reader.line_num} has {len(row)} fields for {width} headers")
@@ -155,10 +187,15 @@ def inspect_deliverables(paths, originals=None, plans=None):
           for pos, field, label, value, other in positions:
             # A row explicitly labelled as the named type needs its discriminator.
             marked = row[pos] == value
-            if not marked and (value in row or label in row):
+            bare = row[pos].strip("()[]<> ").casefold() == label.casefold()
+            companion = not row[pos].strip() and other and other in row
+            if not marked and (bare or value in row or label == row[0] or companion):
               violations.append(f"line {reader.line_num} appears to be {label}: verify {field}={value!r}")
             elif marked and other and other not in row:
               violations.append(f"line {reader.line_num} lacks companion marker {other!r}")
+          for pos, field, rule in choices:
+            if row[pos].strip() and not allowed(row[pos].strip(), rule):
+              violations.append(f"line {reader.line_num} check {field} against {short(rule['options'], 160)}")
       width = width or len(row)
       bad += int(len(row) != width)
       rows += 1

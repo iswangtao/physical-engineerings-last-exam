@@ -299,12 +299,11 @@ _TABLE = {
 }
 TABLE_TOOL = tool(
     "check_tables",
-    'Compare grouped quantities across CSV, TSV, XLSX or XLSM records. Each side e.g. '
-    '{"path":"bundle.zip","member":"items.csv","keys":["id"],"values":["qty","rate"]}. '
-    'Use member only in ZIPs. Optional sheet and header (row, starts at 1). Keys match exactly. '
-    'Sum one decimal column or the product of two, or omit values on both sides to count rows. '
-    'Use common units, plain numbers and an absolute tolerance (default 0). Check formula caches.',
-    ["left", "right"], left=_TABLE, right=_TABLE, tolerance={"type":"number"},
+    'Compare two CSV/TSV/XLSX/XLSM tables by exact keys. Each e.g. '
+    '{"path":"items.csv","keys":["id"],"values":["qty","rate"]}. '
+    'Optional ZIP member, sheet, header row (1-based). Sum one column or products of two, '
+    'omit values for counts. Use plain decimals in common units. Check formula caches. Default absolute tolerance 0.',
+    ["tables"], tables={"type": "array", "items": _TABLE}, tolerance={"type":"number"},
 )
 MCP_TOOLS = [
     tool(
@@ -1825,12 +1824,14 @@ class Agent:
   async def check_geometry(self, path: str) -> str:
     return await self.bash(geometry.build_command(self.path(path)), timeout_sec=20)
 
-  async def check_tables(self, left: dict, right: dict, tolerance: float = 0) -> str:
+  async def check_tables(self, tables: list[dict], tolerance: float = 0) -> str:
+    if not isinstance(tables, list) or len(tables) != 2:
+      raise ValueError("provide exactly two table specifications")
     def resolve(spec):
       if not isinstance(spec, dict) or not isinstance(spec.get("path"), str):
         raise ValueError("expected a table with path and keys")
       return {**spec, "path": self.path(spec["path"])}
-    command = reconcile.build_command(resolve(left), resolve(right), tolerance)
+    command = reconcile.build_command(resolve(tables[0]), resolve(tables[1]), tolerance)
     return await self.bash(command, timeout_sec=25)
 
   async def view_image(self, path: str) -> str:

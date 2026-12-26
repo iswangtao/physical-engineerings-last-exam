@@ -13,6 +13,33 @@ _MARKER = re.compile(
     r"`([^`]{1,70})`(?: (?:and|with) `([^`]{1,70})`)?", re.I)
 
 
+def header_rule(brief):
+  """Only relax matching for an explicit, unambiguous header convention."""
+  text = " ".join(brief.replace("**", "").replace("`", "").lower().split())
+  found = set()
+  pattern = (r"\b(?:csv headers|column (?:headers|names))\s+"
+             r"(?:(?:are |will be )?(?:matched |compared )?)"
+             r"case-?(?: and (punctuation|separator)-?)?insensitive(?:ly)?\b")
+  for match in re.finditer(pattern, text):
+    lead = text[max(0, match.start() - 70):match.start()]
+    if re.search(r"(?:do not|never|don't|cannot|not) (?:\w+ ){0,4}$", lead):
+      continue
+    rest = text[match.end():match.end() + 150]
+    mode = match[1] or "case"
+    more = re.match(r" and (punctuation|separator)-?insensitive(?:ly)?\b", rest)
+    if more:
+      mode = more[1]
+    if mode == "case" and re.match(
+        r" and (?:_,? -|-,? _) and spaces? (?:are |is )?equivalent\b", rest):
+      mode = "separator"
+    if re.search(r"units? in brackets after (?:a |the )?header (?:is |are )?ignored", rest):
+      mode += "+units"
+    found.add(mode)
+  if len(found) == 1:
+    return found.pop()
+  return ""
+
+
 def _fields(text):
   # Only take declarations near the beginning of a file description.
   snippet = text[:2100]
@@ -39,9 +66,33 @@ def _fields(text):
   return re.findall(r"`(\w+)`", items[0]) if items else []
 
 
+def _choices(text, fields):
+  """Literal alternatives only. Do not infer an allowed set from examples or conditional verdicts."""
+  result = {}
+  token = r"`[^`()\n]{1,60}`"
+  series = rf"{token}(?:(?:, |/){token}){{0,10}},? or {token}(?:/{token}){{0,6}}"
+  alt = re.compile(rf"`(\w+)` \(({series})\)|"
+                   rf"`(\w+)` is ({series})(, compared case- and punctuation-insensitively\b|[.;])")
+  seen = set()
+  for m in alt.finditer(text):
+    key = m[1] or m[3]
+    if key not in fields:
+      continue
+    if key in seen:
+      result.pop(key, None)
+      continue
+    seen.add(key)
+    options = re.findall(r"`([^`]+)`", m[2] or m[4])
+    if not all(re.fullmatch(r"[\w /.-]+(?::<\w+>)?|<=|>=|=|<|>", v) for v in options):
+      continue
+    result[key] = {"options": options, "fold": bool(m[5] and m[5].startswith(","))}
+  return result
+
+
 def infer(brief, members):
   """Map an unambiguous target name to its explicit columns and row markers."""
   required = set(members)
+  convention = header_rule(brief)
   items = list(_ENTRY.finditer(brief))
   result, conflicts = {}, set()
   for index, match in enumerate(items):
@@ -49,7 +100,8 @@ def infer(brief, members):
     if name not in required or not name.lower().endswith((".csv", ".tsv")):
       continue
     end = items[index + 1].start() if index + 1 < len(items) else len(brief)
-    text = " ".join(brief[match.end():min(match.end() + 3500, end)].split())
+    section = brief[match.end():min(match.end() + 3500, end)]
+    text = " ".join(section.split())
     fields = _fields(text)
     if (not 2 <= len(fields) <= 80 or len(set(fields)) != len(fields)
         or not all(_FIELD.fullmatch(key) for key in fields)
@@ -57,6 +109,17 @@ def infer(brief, members):
                      text[:85].split("`", 1)[0], re.I)):
       continue
     request = {"fields": fields}
+    if convention and not re.search(r"\bexactly these names\b", text[:180], re.I):
+      request["header_rule"] = convention
+    # File lists can have a separate paragraph on that file's columns.
+    own = re.split(r"\n\s*\n\s*`[^`\n]+\.(?:csv|tsv)` ", section, 1, re.I)[0]
+    sections = [" ".join(own.split())]
+    for paragraph in re.split(r"\n\s*\n", brief):
+      if paragraph.strip().startswith(f"`{name}` "):
+        sections.append(" ".join(paragraph[:1500].split()))
+    options = _choices(" ".join(sections), fields)
+    if options:
+      request["choices"] = options
     count = re.search(r"\b(\d{1,6}) (?:data )?rows?\. (?:columns|headers)\b", text[:190], re.I)
     if count and not re.search(r"\b(?:about|around|least|first|last|most|up to|maximum|minimum|roughly)\b",
                                text[:count.start()], re.I):
