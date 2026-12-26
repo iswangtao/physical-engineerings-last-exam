@@ -65,21 +65,6 @@ def inspect_deliverables(paths, originals=None, plans=None):
         or part.startswith("._") for part in name.split("/")
     )
 
-  def directory(path):
-    names = []
-    seen = 0
-    for base, dirs, files in os.walk(path):
-      seen += len(dirs) + len(files)
-      if seen > 4000:
-        raise ValueError("too many entries to check here, specify individual files")
-      dirs[:] = sorted(d for d in dirs if useful(d))
-      for name in sorted(files):
-        item = Path(base) / name
-        if (useful(name) and not item.is_symlink() and item.is_file()
-            and item.stat().st_size):
-          names.append(item.relative_to(path).as_posix())
-    return listing(names)
-
   office = {
       ".docx": ("word/document.xml", "document"),
       ".xlsx": ("xl/workbook.xml", "workbook"),
@@ -87,6 +72,63 @@ def inspect_deliverables(paths, originals=None, plans=None):
   }
   for ext, spec in list(office.items()):
     office[ext[:-1] + "m"] = spec
+  legacy = {".doc", ".xls", ".ppt"}
+  flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+
+  def directory(path, root_fd, word):
+    names = []
+    seen = checked = documents = skipped = locks = 0
+    budget = {"bytes": 64 << 20, "expanded": 128 << 20}
+
+    def walk(fd, prefix, depth):
+      nonlocal seen, checked, documents, skipped, locks
+      if depth > 12:
+        raise ValueError("directory inspection incomplete beyond 12 levels")
+      with os.scandir(fd) as entries:
+        for item in entries:
+          seen += 1
+          if seen > 4000:
+            raise ValueError("directory inspection incomplete beyond 4000 entries")
+          if not useful(item.name):
+            continue
+          rel = prefix / item.name
+          info = item.stat(follow_symlinks=False)
+          if stat.S_ISDIR(info.st_mode):
+            child = os.open(item.name, flags | os.O_DIRECTORY, dir_fd=fd)
+            try:
+              walk(child, rel, depth + 1)
+            finally:
+              os.close(child)
+            continue
+          if item.name.startswith("~$"):
+            locks += 1
+            continue
+          if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            skipped += 1
+            continue
+          ext = rel.suffix.lower()
+          if ext in office or ext in legacy:
+            try:
+              if checked >= 32:
+                raise ValueError("inspection incomplete beyond 32 Office files")
+              with os.fdopen(os.open(item.name, flags, dir_fd=fd), "rb") as source:
+                check_file(path / rel, source, budget)
+            except Exception as exc:
+              raise ValueError(f"{short(rel)}: {type(exc).__name__}: {short(exc, 400)}") from exc
+            checked += 1
+            documents += int(ext in (".docx", ".docm", ".doc"))
+          elif not info.st_size:
+            skipped += 1
+            continue
+          names.append(str(rel))
+
+    walk(root_fd, Path(), 0)
+    if word and not documents:
+      raise ValueError("missing required Word document (.docx, .docm or .doc)")
+    return (listing(sorted(names)) + f"; checked {checked} Office files "
+            f"(OOXML structure, legacy signatures only), Word={documents}; "
+            f"other files listed only={len(names)-checked}; {locks} locks and {skipped} "
+            "links, empty or special files skipped")
 
   def read_xml(z, name):
     raw = z.read(name)
@@ -275,7 +317,7 @@ def inspect_deliverables(paths, originals=None, plans=None):
       raise ValueError(short(" | ".join(errors), 1600))
     return short(" | ".join(details), 1800) if details else ""
 
-  def package(path, ext, plan=None):
+  def package(path, ext, plan=None, budget=None):
     with zipfile.ZipFile(path) as archive:
       members = archive.infolist()
       names, seen = [], set()
@@ -291,6 +333,10 @@ def inspect_deliverables(paths, originals=None, plans=None):
           names.append(name)
       summary = listing(names)
       total = sum(item.file_size for item in members)
+      if budget is not None:
+        if len(members) > 3000 or total > min(64 << 20, budget["expanded"]):
+          raise ValueError("Office inspection incomplete: member or expanded size limit")
+        budget["expanded"] -= total
       if len(members) <= 3000 and total <= 64 * 1024**2:
         bad = archive.testzip()
         if bad is not None:
@@ -303,6 +349,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
           if part not in names:
             raise ValueError(f"missing Office part {part}")
           if archive.getinfo(part).file_size > 8 * 1024**2:
+            if budget is not None:
+              raise ValueError(f"Office inspection incomplete: {part} exceeds 8 MiB")
             summary += f" ({part} too large to parse)"
             continue
           root = read_xml(archive, part)
@@ -312,6 +360,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
           sheets = [n for n in names if re.fullmatch(r"xl/worksheets/[^/]+\.xml", n)]
           if not sheets:
             raise ValueError("workbook contains no worksheets")
+          if budget is not None and any(archive.getinfo(n).file_size > 6 << 20 for n in sheets):
+            raise ValueError("Office inspection incomplete: worksheet exceeds 6 MiB")
           if total <= 64 << 20:
             summary = workbook(archive, sheets) + ", " + summary
           else:
@@ -320,10 +370,23 @@ def inspect_deliverables(paths, originals=None, plans=None):
           slides = [n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
           if not slides:
             raise ValueError("presentation contains no slides")
+          if budget is not None:
+            for slide in slides:
+              if archive.getinfo(slide).file_size > 6 << 20:
+                raise ValueError("Office inspection incomplete: slide exceeds 6 MiB")
+              if read_xml(archive, slide).tag.rsplit("}", 1)[-1] != "sld":
+                raise ValueError(f"invalid slide {short(slide)}")
           summary = f"{len(slides)} slide(s), " + summary
         if tag == "document" and archive.getinfo(main).file_size <= 8 * 1024**2:
           text = short(" ".join(root.itertext()))
-          if not text and not any(n.startswith("word/media/") for n in names):
+          media = any(n.startswith("word/media/") for n in names)
+          if budget is not None:
+            media = media and any(e.tag.rsplit("}", 1)[-1] in ("drawing", "pict", "object")
+                                  for e in root.iter())
+            if not media and text.strip(" []<>.:-").casefold() in (
+                "placeholder", "todo", "tbd", "insert text here"):
+              raise ValueError("Word document contains only placeholder text")
+          if not text and not media:
             raise ValueError("document has no text or embedded media")
           summary = f"document text={text!r}, " + summary
       if ext == ".zip":
@@ -332,36 +395,63 @@ def inspect_deliverables(paths, originals=None, plans=None):
           summary += " | " + info
       return summary
 
+  def plan_for(path):
+    return (plans or {}).get(os.path.abspath(path), (plans or {}).get(str(path), {}))
+
   def check(path):
-    if path.is_symlink():
-      raise ValueError("symlink, deliver a regular file")
-    if path.is_dir():
-      return directory(path)
-    if not path.is_file():
+    # Open each component separately. No intermediate or final symlink is followed.
+    fd = os.open(path.anchor or ".", flags | os.O_DIRECTORY)
+    try:
+      parts = path.parts[1:] if path.anchor else path.parts
+      for index, part in enumerate(parts):
+        if part == "..":
+          raise ValueError("specify the destination without parent traversal")
+        mode = os.O_DIRECTORY if index + 1 < len(parts) else 0
+        child = os.open(part, flags | mode, dir_fd=fd)
+        os.close(fd)
+        fd = child
+      word = plan_for(path).get("required_format") == "word"
+      if stat.S_ISDIR(os.fstat(fd).st_mode):
+        return directory(path, fd, word)
+      if word:
+        raise ValueError("expected an output directory containing a Word document")
+      with os.fdopen(fd, "rb", closefd=False) as source:
+        return check_file(path, source)
+    finally:
+      os.close(fd)
+
+  def check_file(path, source, budget=None):
+    info = os.fstat(source.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
       raise ValueError("missing or not a regular file")
-    size = path.stat().st_size
+    size = info.st_size
     if not size:
       raise ValueError("empty file")
+    if budget is not None:
+      if size > min(32 << 20, budget["bytes"]):
+        raise ValueError("Office inspection incomplete: 32 MiB file or 64 MiB directory limit")
+      budget["bytes"] -= size
     key = str(path)
-    if (originals and key in originals and size <= 8 << 20
-        and hashlib.sha256(path.read_bytes()).hexdigest() == originals[key]):
-      raise ValueError("unchanged starter file. Complete the requested work and save it here")
+    if originals and size <= 8 << 20:
+      digest = originals.get(os.path.abspath(path), originals.get(key))
+      if digest:
+        if hashlib.sha256(source.read(size)).hexdigest() == digest:
+          raise ValueError("unchanged starter file. Complete the requested work and save it here")
+        source.seek(0)
     ext = path.suffix.lower()
     prefix = f"{size} bytes, "
     if ext in office or ext in (".zip", ".ifczip", ".odt", ".ods", ".odp"):
-      return prefix + package(path, ext, (plans or {}).get(key))
-    with path.open("rb") as f:
-      head = f.read(4096)
-      f.seek(max(0, size - 4096))
-      tail = f.read()
+      return prefix + package(source, ext, plan_for(path), budget)
+    head = source.read(4096)
+    source.seek(max(0, size - 4096))
+    tail = source.read(4096)
     magic = {
         ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",),
         ".gif": (b"GIF87a", b"GIF89a"), ".tif": (b"II*\x00", b"MM\x00*"),
         ".gz": (b"\x1f\x8b",), ".xz": (b"\xfd7zXZ\x00",), ".bz2": (b"BZh",),
         ".doc": (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",),
     }
-    kind = {".jpeg": ".jpg", ".tiff": ".tif", ".tgz": ".gz",
-            ".xls": ".doc", ".ppt": ".doc"}.get(ext, ext)
+    kind = ".doc" if ext in legacy else {".jpeg": ".jpg", ".tiff": ".tif", ".tgz": ".gz"}.get(ext, ext)
     if kind in magic:
       if not head.startswith(magic[kind]):
         raise ValueError(f"bad {ext} signature")
@@ -377,7 +467,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
     if ext in (".py", ".json"):
       if size > 8 * 1024**2:
         raise ValueError("too large for syntax check, verify separately")
-      raw = path.read_bytes()
+      source.seek(0)
+      raw = source.read(size)
       if ext == ".py":
         compile(raw, str(path), "exec", dont_inherit=True)
         prefix += "syntax OK, "

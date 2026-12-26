@@ -45,6 +45,7 @@ import taskbridge
 import archive_plan
 import deliverables
 import geometry
+import handoff
 import reconcile
 import record_reader
 import source_preview
@@ -908,6 +909,11 @@ class Agent:
     self.paths = workflow.output_paths(session.instruction, session.workdir)
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
     self.plans = {}
+    self.handoff = handoff.infer(session.instruction)
+    self.followup = False
+    dirs = [p for p in self.paths if p.endswith("/")]
+    if len(dirs) == 1 and len(self.paths) == 1 and self.handoff["word"]:
+      self.plans[posixpath.normpath(self.path(dirs[0]))] = {"required_format": "word"}
     if len(packages) == 1:
       manifest = archive_plan.plan(session.instruction)
       tables = table_contract.infer(session.instruction, manifest["required"])
@@ -1003,6 +1009,8 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    if guidance := handoff.advice(self.handoff):
+      self.messages[1]["content"] += "\n\n" + guidance
     for path, plan in self.plans.items():
       if plan.get("required") or plan.get("advisory"):
         self.messages[1]["content"] += (
@@ -1133,6 +1141,15 @@ class Agent:
             "recheck their contents. For a remote MCP destination, verify through "
             "that service instead. Ignore optional or incorrectly inferred paths."
         )
+    if self.handoff["services"] and self.mcp and not self.followup:
+      self.followup = True
+      return (
+          "Before finalizing, verify " + ", ".join(self.handoff["services"]) +
+          " against the brief. A file check cannot verify service state. If needed, "
+          "use a read-only lookup in the task system to confirm what was saved. "
+          "Do not repeat writes. Respect all conditions and authorization limits. "
+          "If already verified, give the requested answer. State any remaining uncertainty."
+      )
     if not self.repairs and (not self.tool_count or re.match(
         r"(?i)^\s*(?:I (?:will|plan to|am going to)|I'll|Let me)\b", text
     )):
