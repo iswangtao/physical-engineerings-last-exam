@@ -136,3 +136,38 @@ def infer(brief, members):
       conflicts.add(name)
     result[name] = request
   return {n: r for n, r in result.items() if n not in conflicts}
+
+
+def serialize(rows, fields, suffix):
+  """Quote literal cells, preserving decimals, leading zeros and line breaks."""
+  import csv
+  import io
+
+  if suffix not in (".csv", ".tsv") or not isinstance(rows, list) or not rows:
+    raise ValueError("provide a nonempty array of data rows for a CSV or TSV")
+  if len(rows) > 20000:
+    raise ValueError("use a script for tables over 20000 rows")
+  if rows[0] == fields:
+    raise ValueError("omit the header, it is supplied from the brief")
+  delimiter = "\t" if suffix == ".tsv" else ","
+  buf = io.StringIO(newline="")
+  writer = csv.writer(buf, delimiter=delimiter)
+  writer.writerow(fields)
+  for i, row in enumerate(rows, 1):
+    if not isinstance(row, list) or len(row) != len(fields):
+      raise ValueError(f"data row {i} needs {len(fields)} separate cells in order: {', '.join(fields)[:360]}")
+    if not all(isinstance(c, str) and "\x00" not in c and len(c) <= 65536 for c in row):
+      raise ValueError(f"data row {i} needs strings, up to 65536 characters each, without NUL")
+    if not any(cell.strip() for cell in row):
+      raise ValueError(f"data row {i} is empty")
+    writer.writerow(row)
+    if buf.tell() > 2 << 20:
+      raise ValueError("use a script for tables over 2 MiB")
+  text = buf.getvalue()
+  if len(text.encode()) > 2 << 20:
+    raise ValueError("use a script for tables over 2 MiB")
+  buf.seek(0)
+  reader = csv.reader(buf, delimiter=delimiter, strict=True)
+  if next(reader, None) != fields or any(next(reader, None) != row for row in rows) or next(reader, None) is not None:
+    raise ValueError("table readback differed from the input rows")
+  return text

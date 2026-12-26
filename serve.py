@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
 import hashlib
 import json
 import os
@@ -315,6 +316,14 @@ PACK_TOOL = tool(
     "Refresh an existing ZIP with the same names after edits, then inspect it. "
     "Use only when the checklist is complete. Replaces the member contents.",
     ["source"], source={"type":"string", "description":"Relative directory, e.g. . or output"},
+)
+ROW_TOOL = tool(
+    "write_table",
+    "Replace a declared project CSV or TSV from data rows. Supply strings in the listed "
+    "column order, without a header. Each description is one cell, even with commas. "
+    "The tool writes the header, quotes cells and checks the table before saving.",
+    ["path", "rows"], path={"type": "string"},
+    rows={"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
 )
 MCP_TOOLS = [
     tool(
@@ -915,6 +924,7 @@ class Agent:
     self.failures = workflow.Attempts()
     self.repeat_command = workflow.RepeatCommand()
     self.package = None
+    self.row_tables = {}
     self.workdir = session.workdir
     self.paths = workflow.output_paths(session.instruction, session.workdir)
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
@@ -960,6 +970,9 @@ class Agent:
           return
         self.package = (target, plan["required"])
         self.tools.append(PACK_TOOL)
+        if plan.get("tables") and len(self.tools) < MAX_TOOLS:
+          self.row_tables = plan["tables"]
+          self.tools.append(ROW_TOOL)
 
   async def open_project(self) -> None:
     """Give the solver a first source and distinguish starters from new work."""
@@ -1074,6 +1087,10 @@ class Agent:
         if plan.get("advisory"):
           self.messages[1]["content"] += "\n" + clip(" ".join(plan["advisory"]), 600)
         for name, table in plan.get("tables", {}).items():
+          if name in self.row_tables:
+            self.messages[1]["content"] += (
+                f"\nwrite_table {name} data rows in this order: " + ", ".join(table["fields"])
+            )
           if "rows" in table:
             self.messages[1]["content"] += f"\nVerify {name} has {table['rows']} data rows."
           for field, label, value, other in table.get("markers", []):
@@ -1850,7 +1867,7 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log("tool: " + (name if name in {
-        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, PACK_TOOL]} else "MCP"))
+        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, PACK_TOOL, ROW_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1868,6 +1885,7 @@ class Agent:
           "check_tables": self.check_tables,
           "check_delivery": self.check_delivery,
           "pack_delivery": self.pack_delivery,
+          "write_table": self.write_table,
           "view_image": self.view_image,
           "bash": self.bash,
           "read_file": self.read_file,
@@ -2006,6 +2024,47 @@ class Agent:
       )
     return data.decode("utf-8", "replace") or "(empty file)"
 
+  def table_target(self, path):
+    """Match a flat package member in a project-relative staging directory."""
+    if not self.row_tables or not isinstance(path, str) or ".." in path.split("/"):
+      return None
+    relative = posixpath.relpath(self.path(path), self.workdir)
+    folder, name = posixpath.split(relative)
+    if (not packing.valid_path(relative) or name not in self.row_tables
+        or path.endswith(("/", "/."))):
+      return None
+    return self.row_tables[name], posixpath.splitext(name)[1].lower(), folder or "."
+
+  def table_note(self, path, text):
+    """Report problems in a full source write. The archive can still be stale."""
+    target = self.table_target(path)
+    if not target:
+      return ""
+    schema, suffix, source = target
+    if len(text) > 2 << 20 or len(text.encode()) > 2 << 20:
+      return "\nLarge table. Check the complete file with Python before packing."
+    try:
+      info = deliverables.parse_table(text.encode(), suffix, schema)
+    except (ValueError, csv.Error) as exc:
+      return (f"\nREVIEW TABLE before packing. {str(exc)[:520]} "
+              "Use write_table for quoted cells. Verify against the brief.")
+    return (f"\nSource only. {info}. Verify quantities, then use pack_delivery "
+            f"with source={source!r} once all files are ready there.")
+
+  async def write_table(self, path: str, rows: list[list[str]]) -> str:
+    target = self.table_target(path)
+    if not target:
+      return "error: use the declared CSV or TSV name inside the project"
+    schema, suffix, source = target
+    try:
+      text = table_contract.serialize(rows, schema["fields"], suffix)
+      deliverables.parse_table(text.encode(), suffix, schema)
+    except (ValueError, csv.Error) as exc:
+      return f"error: no write. {str(exc)[:550]} Check the inferred fields against the brief."
+    size = await self.session.write_file(self.path(path), text)
+    return (f"{path} now holds {size} bytes, {len(rows)} data rows. Check quantities. "
+            f"Use pack_delivery with source={source!r} when all files are ready there.")
+
   async def write_file(
       self, path: str, content: str, append: bool = False
   ) -> str:
@@ -2024,7 +2083,8 @@ class Agent:
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
-    return f"{path} now holds {size} bytes"
+    note = "" if append else self.table_note(path, content)
+    return f"{path} now holds {size} bytes" + note
 
   async def edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool = False
@@ -2052,11 +2112,9 @@ class Agent:
           f"error: old_text occurs {count} times in {path}; add context to make"
           " it unique, or set replace_all"
       )
-    await self.session.write_file(
-        self.path(path),
-        text.replace(old_text, new_text, -1 if replace_all else 1),
-    )
-    return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+    changed = text.replace(old_text, new_text, -1 if replace_all else 1)
+    await self.session.write_file(self.path(path), changed)
+    return f"replaced {count if replace_all else 1} occurrence(s) in {path}" + self.table_note(path, changed)
 
   def unread(self) -> list[dict[str, Any]]:
     """Returns tool result messages appended after the last assistant turn.
