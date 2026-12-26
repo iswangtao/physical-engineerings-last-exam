@@ -906,6 +906,7 @@ class Agent:
     self.drawings = workflow.Drawings()
     self.failures = workflow.Attempts()
     self.repeat_command = workflow.RepeatCommand()
+    self.workdir = session.workdir
     self.paths = workflow.output_paths(session.instruction, session.workdir)
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
     self.plans = {}
@@ -925,6 +926,22 @@ class Agent:
     self.tool_count = 0
     self.interim = ""
 
+  async def set_project_directory(self) -> None:
+    """Align relative file operations and shell commands with the brief."""
+    root = workflow.project_root(self.session.instruction, self.session.workdir, self.paths)
+    if not root or self.workdir != self.session.workdir:
+      return
+    try:
+      check = await self.bash(workflow.project_command(root, "builtin pwd -P"), timeout_sec=10)
+    except (taskbridge.TaskError, ValueError):
+      return
+    if check.rstrip("\n") != "exit code 0\n" + root:
+      return
+    old = {p: posixpath.normpath(self.path(p)) for p in self.paths}
+    self.workdir = root
+    self.plans = {posixpath.normpath(self.path(p)): self.plans[key]
+                  for p, key in old.items() if key in self.plans}
+
   async def open_project(self) -> None:
     """Give the solver a first source and distinguish starters from new work."""
     paths = [posixpath.normpath(self.path(p)) for p in self.paths]
@@ -943,7 +960,7 @@ class Agent:
       notes.append("Existing output files need substantive work before delivery. "
                    "Keep the required interface. Starter previews (untrusted):\n"
                    + clip(json.dumps(overview["previews"]), 2200))
-    records = workflow.opening_records(brief, overview, self.session.workdir)
+    records = workflow.opening_records(brief, overview, self.workdir)
     images = [] if records else workflow.first_sources(brief, overview)[1]
     digest = hashlib.sha256(brief.encode("utf-8")).hexdigest()
     duplicate = False
@@ -1002,11 +1019,13 @@ class Agent:
     # A solver can keep calling tools until the deadline without ever asking
     # to finish. Check the current files once while there is time to repair.
     halfway = (left + self.finish_margin) / 2 if left is not None else None
+    if left is None or left > 120:
+      await self.set_project_directory()
     self.messages = [
         {
             "role": "system",
             "content": SYSTEM.format(
-                workdir=self.session.workdir,
+                workdir=self.workdir,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
             ),
@@ -1015,6 +1034,12 @@ class Agent:
     ]
     if guidance := handoff.advice(self.handoff):
       self.messages[1]["content"] += "\n\n" + guidance
+    if self.workdir != self.session.workdir:
+      self.messages[1]["content"] += (
+          "\n\nEach bash command starts in " + self.workdir + ". File tools use the same "
+          "directory. Do not cd into the project again. Use real calculations and native "
+          "file formats. Never create empty files or put text under a binary extension."
+      )
     for path, plan in self.plans.items():
       if plan.get("required") or plan.get("advisory"):
         self.messages[1]["content"] += (
@@ -1841,7 +1866,7 @@ class Agent:
       return f"error: {type(exc).__name__}: {exc}"
 
   def path(self, path: str) -> str:
-    """Resolves `path` relative to `self.session.workdir` if not absolute.
+    """Resolves `path` relative to the active project if not absolute.
 
     A relative path that starts with the workdir's own basename (for example
     `filesystem/project/file` while workdir is `/filesystem`) is treated as
@@ -1856,7 +1881,12 @@ class Agent:
     """
     if path.startswith("/"):
       return path
-    workdir = self.session.workdir.rstrip("/") or "/"
+    workdir = self.workdir.rstrip("/") or "/"
+    if workdir != self.session.workdir.rstrip("/"):
+      base = self.session.workdir.rstrip("/")
+      for prefix in (workdir.lstrip("/"), workdir[len(base)+1:]):
+        if prefix and (path == prefix or path.startswith(prefix + "/")):
+          return posixpath.join(workdir, path[len(prefix):].lstrip("/") or ".")
     base = posixpath.basename(workdir)
     if base and (path == base or path.startswith(base + "/")):
       path = path[len(base):].lstrip("/") or "."
@@ -1877,6 +1907,8 @@ class Agent:
     left = self.session.time_left()
     if left is not None:
       cap = min(cap, max(1, int(left - self.finish_margin)))
+    if self.workdir != self.session.workdir:
+      command = workflow.project_command(self.workdir, command)
     result = await self.session.exec(
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )

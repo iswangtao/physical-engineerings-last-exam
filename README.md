@@ -15,6 +15,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 7. After half the working time has elapsed, the next batch of tool calls can trigger one read-only delivery check. The agent skips it if a repair has begun, the batch already checked delivery, no path is known or at most a minute remains before wrap-up. Failures appear before the next ordinary response. This leaves both final repair attempts available. An interrupted wrap-up keeps an existing answer draft when available. Text accompanying a tool call or a requested repair remains provisional.
 
+8. Some briefs give both a project directory and an absolute delivery path inside it. When the opening statement identifies a single nested directory and the physical path agrees, file tools resolve relative names there. Each shell command starts there too. Absolute paths stay unchanged. If the directory later becomes unavailable, the shell stops before running the command.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

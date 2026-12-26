@@ -177,6 +177,35 @@ def _local(ref, workdir):
   return ref.removeprefix("./")
 
 
+def project_root(brief, workdir, paths):
+  """Use an explicit nested work directory corroborated by the delivery path."""
+  base = workdir.rstrip("/")
+  if not _project_dir(base) or not _safe_name(base[1:]):
+    return None
+  start = re.match(r"\s*(?:you are working in|work in|project (?:directory|root) is)\s+"
+                   r"(?P<path>" + _REF + r")(?=[\s.,;:]|$)", brief, re.I)
+  if not start:
+    return None
+  root = _unquote(start["path"]).removesuffix("/")
+  if not root.startswith(base + "/") or not _safe_name(root[1:]):
+    return None
+  targets = [p for p in paths if p.startswith("/")]
+  if not targets or not all(p.startswith(root + "/") for p in targets):
+    return None
+  for match in _PROJECT.finditer(brief):
+    other = _unquote(match["root"]).removesuffix("/")
+    if other.startswith("/") and other != root and not other.startswith(root + "/"):
+      return None
+  return root
+
+
+def project_command(root, command):
+  """Run only if the physical project directory matches the brief."""
+  path = shlex.quote(root)
+  return (f"builtin cd -P -- {path} && [[ $PWD == {path} ]] || "
+          "{ echo 'Project directory unavailable' >&2; exit 1; }\n" + command)
+
+
 def opening_records(brief, overview, workdir):
   """Return up to two explicit opening records relative to the task workdir."""
   if workdir is not None:
