@@ -127,7 +127,7 @@ def inspect_deliverables(paths, originals=None, plans=None):
       note += f", review error cells={errors}, uncached formulas={pending}"
     return note
 
-  def parse_table(raw, ext):
+  def parse_table(raw, ext, contract=None):
     try:
       text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -135,14 +135,40 @@ def inspect_deliverables(paths, originals=None, plans=None):
     delimiter = "\t" if ext == ".tsv" else ","
     rows = bad = 0
     width = None
-    for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True):
+    fields = (contract or {}).get("fields", [])
+    positions, violations = [], []
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+    for row in reader:
       if not any(cell.strip() for cell in row):
         continue
+      if not rows and fields:
+        missing = [name for name in fields if name not in row]
+        repeated = [name for name in fields if row.count(name) > 1]
+        if missing or repeated:
+          raise ValueError(f"headers from brief missing={short(missing, 380)} repeated={short(repeated)}")
+        for field, label, value, other in contract.get("markers", []):
+          positions.append((row.index(field), field, label, value, other))
+      elif fields and len(violations) < 5:
+        if len(row) != width:
+          violations.append(f"line {reader.line_num} has {len(row)} fields for {width} headers")
+        else:
+          for pos, field, label, value, other in positions:
+            # A row explicitly labelled as the named type needs its discriminator.
+            marked = row[pos] == value
+            if not marked and (value in row or label in row):
+              violations.append(f"line {reader.line_num} appears to be {label}: verify {field}={value!r}")
+            elif marked and other and other not in row:
+              violations.append(f"line {reader.line_num} lacks companion marker {other!r}")
       width = width or len(row)
       bad += int(len(row) != width)
       rows += 1
     if not rows:
       raise ValueError("no values in table")
+    expected = (contract or {}).get("rows")
+    if expected is not None and rows - 1 != expected:
+      violations.append(f"expected {expected} data rows, found {rows - 1}")
+    if violations:
+      raise ValueError(short(" | ".join(violations), 610))
     summary = f"{rows} rows, {width} initial columns"
     if rows == 1:
       summary += ", verify this is not just a header"
@@ -152,10 +178,12 @@ def inspect_deliverables(paths, originals=None, plans=None):
 
   def inspect_contents(z, names, plan):
     required = plan.get("required", [])
+    tables = plan.get("tables", {})
     lookup = set(names)
     for prefix in plan.get("prefixes", []):
       if names and all(name.startswith(prefix) for name in names):
         required = [prefix + n for n in required]
+        tables = {prefix + n: spec for n, spec in tables.items()}
         break
     missing = [n for n in required if n not in lookup]
     errors, details = [], []
@@ -186,7 +214,12 @@ def inspect_deliverables(paths, originals=None, plans=None):
           info = package(io.BytesIO(data), kind)
           details.append(f"{label}: {short(info, 210)}")
         elif kind in (".csv", ".tsv"):
-          details.append(f"{label}: {parse_table(data, kind)}")
+          contract = tables.get(name)
+          if contract is None and missing:
+            matches = [tables[n] for n in missing if n in tables and name.endswith("/" + n)]
+            if len(matches) == 1:
+              contract = matches[0]
+          details.append(f"{label}: {parse_table(data, kind, contract)}")
         elif kind == ".json":
           json.loads(data)
         elif kind == ".pdf" and (not data.startswith(b"%PDF-") or b"%%EOF" not in data[-4096:]):
@@ -198,7 +231,7 @@ def inspect_deliverables(paths, originals=None, plans=None):
           if b"SECTION" not in data[:4096].upper() or b"EOF" not in data[-4096:].upper():
             details.append(label + " lacks expected DXF markers, verify separately")
       except Exception as exc:
-        errors.append(f"{label}: {type(exc).__name__}: {short(exc)}")
+        errors.append(f"{label}: {type(exc).__name__}: {short(exc, 520)}")
       if len(errors) >= 10:
         break
     if errors:

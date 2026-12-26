@@ -1,7 +1,8 @@
 """Session-local checks for project evidence, handoff and failed tool calls."""
 
 import base64
-from collections import Counter
+from collections import Counter, deque
+import hashlib
 import inspect
 import re
 import shlex
@@ -44,6 +45,56 @@ def output_paths(brief, workdir):
   if not paths and re.search(r"\bsave\b[^.\n]{0,90}\bunder\s+[`*]*output/", brief, re.I):
     paths.append('output/')
   return paths[:8]
+
+
+class RepeatCommand:
+  """Notice identical shell failures even when reads or writes intervene."""
+
+  WINDOW = 8
+  THRESHOLD = 3
+  LOCAL = frozenset({
+      "bash", "inspect_records", "check_delivery", "check_geometry", "check_tables",
+      "read_file", "write_file", "edit_file", "view_image",
+  })
+
+  def __init__(self):
+    self._recent = deque(maxlen=self.WINDOW)
+    self._reported = set()
+
+  @staticmethod
+  def _signature(name, args, result):
+    if name != "bash" or not isinstance(args, dict) or not isinstance(result, str):
+      return None
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+      return None
+    status = re.match(r"exit code (-?[1-9]\d*)\r?(?:\n|$)", result)
+    if not status or status[1] == "124":
+      return None
+    if re.search(r"\b(?:timed? out|timeout(?:expired|error)?)\b|"
+                 r"\[\.\.\. \d+ characters cut \.\.\.\]", result, re.I):
+      return None
+    return tuple(hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+                 for text in (command, result))
+
+  def observe(self, name: str, args: dict, result: str) -> str:
+    """Run after the tool completes and before any hints are added to its result."""
+    if name not in self.LOCAL:
+      return ""
+    key = self._signature(name, args, result)
+    self._recent.append(key)
+    if key is None or key in self._reported or self._recent.count(key) < self.THRESHOLD:
+      return ""
+    self._reported.add(key)
+    if "ModuleNotFoundError:" in result or "ImportError:" in result:
+      tip = ("Check the interpreter and reproduce the import in isolation. "
+             "Use installed alternatives or the standard library if a dependency is absent.")
+    else:
+      tip = ("Test the first failing assumption separately. Check the actual inputs "
+             "and whether edits changed the file being used. Try a different method "
+             "if the failure persists.")
+    return (f"\n[Identical command and failure {self.THRESHOLD} times in the last "
+            f"{self.WINDOW} local actions] {tip}")
 
 
 class Attempts:

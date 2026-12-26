@@ -44,7 +44,9 @@ import taskbridge
 import archive_plan
 import deliverables
 import geometry
+import reconcile
 import record_reader
+import table_contract
 import workflow
 
 MODEL = os.environ.get("MODEL_NAME", "")
@@ -282,6 +284,27 @@ GEOMETRY_TOOL = tool(
     '"tolerance_mm":0,"ignore_same_net":false}. Only unit and boxes required. '
     'Omit net on obstacles. Pad expands both faces per axis. Check actual geometry and ports separately.',
     ["path"], path={"type": "string"},
+)
+_TABLE = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string"},
+        "member": {"type": "string"},
+        "sheet": {"type": "string"},
+        "header": {"type": "integer"},
+        "keys": {"type": "array", "items": {"type": "string"}},
+        "values": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["path", "keys"],
+}
+TABLE_TOOL = tool(
+    "check_tables",
+    'Compare grouped quantities across CSV, TSV, XLSX or XLSM records. Each side e.g. '
+    '{"path":"bundle.zip","member":"items.csv","keys":["id"],"values":["qty","rate"]}. '
+    'Use member only in ZIPs. Optional sheet and header (row, starts at 1). Keys match exactly. '
+    'Sum one decimal column or the product of two, or omit values on both sides to count rows. '
+    'Use common units, plain numbers and an absolute tolerance (default 0). Check formula caches.',
+    ["left", "right"], left=_TABLE, right=_TABLE, tolerance={"type":"number"},
 )
 MCP_TOOLS = [
     tool(
@@ -856,6 +879,9 @@ class Agent:
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.tools = list(TOOLS)
+    if re.search(r"\b(?:csv|tsv|xls[xm]|workbooks?|spreadsheets?|takeoffs?|bills? of materials)\b",
+                 session.instruction, re.I):
+      self.tools.append(TABLE_TOOL)
     if re.search(r"\b(?:IFC\d*|CAD|clearances?|clashes|clash|collisions?|routing|3D|BIM)\b",
                  session.instruction, re.I):
       self.tools.append(GEOMETRY_TOOL)
@@ -877,11 +903,15 @@ class Agent:
     self.finish_margin = FINISH_MARGIN_SEC
     self.drawings = workflow.Drawings()
     self.failures = workflow.Attempts()
+    self.repeat_command = workflow.RepeatCommand()
     self.paths = workflow.output_paths(session.instruction, session.workdir)
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
     self.plans = {}
     if len(packages) == 1:
       manifest = archive_plan.plan(session.instruction)
+      tables = table_contract.infer(session.instruction, manifest["required"])
+      if tables:
+        manifest["tables"] = tables
       self.plans[posixpath.normpath(self.path(packages[0]))] = manifest
     self.originals: dict[str, str] = {}
     self.repairs = 0
@@ -960,6 +990,14 @@ class Agent:
         )
         if plan.get("advisory"):
           self.messages[1]["content"] += "\n" + clip(" ".join(plan["advisory"]), 600)
+        for name, table in plan.get("tables", {}).items():
+          if "rows" in table:
+            self.messages[1]["content"] += f"\nVerify {name} has {table['rows']} data rows."
+          for field, label, value, other in table.get("markers", []):
+            note = f"\nVerify {name} classifies {label} rows using {field}={value!r}."
+            if other:
+              note += f" Check the companion marker {other!r}."
+            self.messages[1]["content"] += note
     # Inspect only the project workspace. Other working directories may hold
     # service infrastructure. Keep the brief as the stable user turn.
     if (len(self.session.instruction) >= 500 and self.session.workdir.rstrip("/") not in ("", "/app")
@@ -1033,7 +1071,10 @@ class Agent:
             else args
         )
         self.tool_count += 1
-        result += self.failures.observe(call["name"], result)
+        diagnostic = self.failures.observe(call["name"], result)
+        repeat = self.repeat_command.observe(
+            call["name"], args if isinstance(args, dict) else {}, result)
+        result += repeat or diagnostic
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
@@ -1684,7 +1725,7 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log("tool: " + (name if name in {
-        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL]} else "MCP"))
+        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1699,6 +1740,7 @@ class Agent:
       handler = {
           "inspect_records": self.inspect_records,
           "check_geometry": self.check_geometry,
+          "check_tables": self.check_tables,
           "check_delivery": self.check_delivery,
           "view_image": self.view_image,
           "bash": self.bash,
@@ -1782,6 +1824,14 @@ class Agent:
 
   async def check_geometry(self, path: str) -> str:
     return await self.bash(geometry.build_command(self.path(path)), timeout_sec=20)
+
+  async def check_tables(self, left: dict, right: dict, tolerance: float = 0) -> str:
+    def resolve(spec):
+      if not isinstance(spec, dict) or not isinstance(spec.get("path"), str):
+        raise ValueError("expected a table with path and keys")
+      return {**spec, "path": self.path(spec["path"])}
+    command = reconcile.build_command(resolve(left), resolve(right), tolerance)
+    return await self.bash(command, timeout_sec=25)
 
   async def view_image(self, path: str) -> str:
     return self.drawings.add(path, await self.session.read_file(self.path(path)))
