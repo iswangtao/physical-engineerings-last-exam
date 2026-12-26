@@ -2,7 +2,9 @@
 
 import base64
 from collections import Counter
+import inspect
 import re
+import shlex
 
 
 # Use only explicit output paths in the brief. A basename in a records system
@@ -78,19 +80,176 @@ class Attempts:
     return f"\n[Repeated failure {n}] {tip}"
 
 
+_PROTECTED = re.compile(
+    r"(?:^|[\W_])(?:tests?|testing|verifiers?|graders?|grading|evals?|evaluation|oracle|"
+    r"rubrics?|scoring|scorers?|scores?|answers?|ground[ _-]?truth|hidden|__pycache__|"
+    r"secrets?|keys?|passwords?|passwd|credentials?|tokens?|api[ _-]?keys?|private|"
+    r"oauth|auth|ssh|login|env|cookies?|config|id[ _-](?:rsa|ed25519))(?:[\W_]|$)", re.I)
+_REF = r'(?:`[^`\r\n]{1,512}`|"[^"\r\n]{1,512}"|\x27[^\x27\r\n]{1,512}\x27|[\w./-]{1,512})'
+_PROJECT = re.compile(
+    r"\b(?:working in|work in|project (?:directory|root|folder)(?: is|:)?|"
+    r"(?:project )?(?:documents|files|materials) are (?:in|under))\s+"
+    r"(?:\*\*)?(?P<root>" + _REF + r")", re.I)
+_READ = re.compile(
+    r"\b(?:read(?:\*\*)?\s+(?:\*\*)?(?P<after>" + _REF + r")(?:\*\*)?"
+    r"(?:\s+there)?\s+(?:\*\*)?first\b|"
+    r"(?:first,?\s+read|start by reading)\s+(?:\*\*)?(?P<before>" + _REF + r")"
+    r"(?:\*\*)?(?=[\s,.;:)]|$))", re.I)
+
+
+def _safe_name(path):
+  parts = path.split("/")
+  return (len(path) <= 1024 and len(parts) <= 32 and all(
+      re.fullmatch(r"\w[\w .()-]{0,254}", part)
+      and not part.endswith((" ", ".")) and not _PROTECTED.search(part)
+      for part in parts))
+
+
+def _project_dir(path):
+  return (path.startswith("/") and path not in ("/", "/app")
+          and path.split("/", 2)[1] not in (
+              "bin", "boot", "dev", "etc", "lib", "proc", "root", "run", "sbin", "sys", "usr"))
+
+
+def _unquote(ref):
+  return ref[1:-1] if ref.startswith(("`", '"', "'")) else ref.removesuffix(".")
+
+
+def _local(ref, workdir):
+  """Convert an explicit path only. Never search the inventory for a basename."""
+  if ref.startswith("/"):
+    if not workdir or not (ref == workdir or ref.startswith(workdir + "/")):
+      return None
+    ref = ref[len(workdir):].removeprefix("/")
+    if not ref:
+      return ""
+  return ref.removeprefix("./")
+
+
+def opening_records(brief, overview, workdir):
+  """Return up to two explicit opening records relative to the task workdir."""
+  if workdir is not None:
+    workdir = workdir.rstrip("/")
+    if not _project_dir(workdir) or not _safe_name(workdir[1:]):
+      return []
+  # Remove examples before considering directives and project anchors.
+  brief = re.sub(r"(?ms)^ *(```|~~~).*?^ *\1[^\n]*", "", brief)
+  first = _READ.search(brief)
+  if not first:
+    return []
+  root = ""
+  # Later material directories describe inputs below the opening scope.
+  for match in _PROJECT.finditer(brief, 0, first.start()):
+    token = match["root"]
+    if "/" not in token and token[0] not in "`\x22'":
+      continue  # A phrase such as "working in teams" gives no path.
+    ref = _unquote(token).removesuffix("/")
+    if not ref:
+      return []
+    folder = _local(ref, workdir)
+    if folder is None or (folder and not _safe_name(folder)):
+      return []
+    if not folder or root == folder or root.startswith(folder + "/"):
+      continue
+    if root and not folder.startswith(root + "/"):
+      return []  # No single project scope.
+    root = folder
+
+  files = overview["files"]
+  result = []
+  for match in _READ.finditer(brief):
+    if match.start() > first.end() and _PROJECT.search(brief, first.end(), match.start()):
+      break  # A later opener might be scoped to a different directory.
+    if match["before"] and re.match(r"\s*(?:or\b|/)", brief[match.end():], re.I):
+      continue
+    before = brief[max(0, match.start() - 50):match.start()].rstrip("*")
+    if re.search(r"\b(?:not|never|don't|avoid|optional(?:ly)?|may|needn't)\s*$", before, re.I):
+      continue
+    raw = _unquote(match["after"] or match["before"])
+    name = _local(raw, workdir)
+    if not name or not name.lower().endswith((".md", ".txt")):
+      continue
+    if root and not name.startswith(root + "/"):
+      if raw.startswith("/"):
+        continue
+      name = root + "/" + name
+    if not _safe_name(name):
+      continue
+    if "/" not in raw and not root and any(f.endswith("/" + name) for f in files):
+      continue
+    # A partial inventory is not evidence of absence. Only the exact requested
+    # path can be probed, with a link-safe reader in the task container.
+    if name not in files and not overview["partial"]:
+      continue
+    if name not in result:
+      result.append(name)
+    if len(result) == 2:
+      break
+  return result
+
+
+def opening_command(name, limit=25):
+  """Open a relative text record without following unlisted links."""
+  if not isinstance(name, str) or not _safe_name(name) or not name.lower().endswith((".md", ".txt")):
+    raise ValueError("expected a visible project .md or .txt record")
+  args = (str(name), max(1, min(100, int(limit))))
+  code = (inspect.getsource(_project_dir) + "\n" + inspect.getsource(_read_opening)
+          + f"\nraise SystemExit(_read_opening(*{args!a}))")
+  return "python3 -IBS -c " + shlex.quote(code)
+
+
+def _read_opening(name, limit):
+  """Mirror record_reader line labels for a regular file opened by descriptor."""
+  import os
+  import stat
+
+  fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+  try:
+    if not _project_dir(os.getcwd()):
+      raise ValueError("project workdir required")
+    parts = name.split("/")
+    for index, part in enumerate(parts):
+      mode = os.O_NONBLOCK if index + 1 == len(parts) else os.O_DIRECTORY
+      child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | mode, dir_fd=fd)
+      os.close(fd)
+      fd = child
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+      raise ValueError("expected a regular file without links")
+    with os.fdopen(fd, "rb", closefd=False) as source:
+      data = source.read((1 << 20) + 1)
+    if len(data) > 1 << 20 or b"\0" in data:
+      raise ValueError("expected a text record of at most 1 MiB")
+    print(f"Source {name!r}")
+    shown = used = 0
+    for index, value in enumerate(data.decode("utf-8-sig", "replace").splitlines(), 1):
+      if not value.strip():
+        continue
+      line = " ".join(f"line {index}: {value}".split())
+      if len(line) > 900:
+        line = line[:900] + " …"
+      if shown == limit or used + len(line) > 12000:
+        print(f"[more matches, continue with start={shown + 1}]")
+        break
+      print(line)
+      used += len(line) + 1
+      shown += 1
+    if not shown:
+      print("[no records on this page, 0 total matches]")
+  except (OSError, ValueError) as exc:
+    print(f"error: {type(exc).__name__}: {str(exc)[:300]}")
+    return 1
+  finally:
+    os.close(fd)
+  return 0
+
+
 def first_sources(brief, overview):
   """Find a requested opening document or a complete, small drawing set."""
   files = overview["files"]
-  first = re.search(
-      r"\bread\s+[`*\x22']*([\w.-]+\.(?:txt|md))[`*\x22']*(?:\s+there)?\s+first\b",
-      brief, re.I)
-  if first:
-    filename = first[1]
-    matches = [name for name in files if name == filename or (
-        name.endswith("/" + filename)
-        and (not overview["partial"] or name.rsplit("/", 1)[0] in brief)
-    )]
-    return (matches[0] if len(matches) == 1 else None), []
+  if _READ.search(brief):
+    records = opening_records(brief, dict(overview, partial=False), None)
+    return (records[0] if records else None), []
   if overview["partial"] or not re.search(r"\b(?:drawings?|sheets?|plans?|PNGs?)\b", brief, re.I):
     return None, []
   images = [

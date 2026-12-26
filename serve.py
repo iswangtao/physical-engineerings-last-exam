@@ -41,7 +41,9 @@ from typing import Any
 import openai
 import taskbridge
 
+import archive_plan
 import deliverables
+import geometry
 import record_reader
 import workflow
 
@@ -67,7 +69,7 @@ COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
-# functions one request may offer (OpenAI's limit), the built-in four included
+# functions one request may offer, including the built-in tools
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
@@ -220,8 +222,8 @@ TOOLS = [
     ),
     tool(
         "check_delivery",
-        "Inspect up to 12 finished project files. Check paths, sizes, ZIP members, Office structure, "
-        "Python/JSON syntax and file signatures without executing them. Prefer individual file paths.",
+        "Inspect up to 12 finished files without executing them. Check paths, ZIP contents, spreadsheet "
+        "population, file signatures and syntax. Compare the main package with names inferred from the brief.",
         ["paths"],
         paths={"type": "array", "items": {"type": "string"}},
     ),
@@ -271,6 +273,16 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+GEOMETRY_TOOL = tool(
+    "check_geometry",
+    'Check axis-aligned envelopes for overlaps, network components and target coverage. '
+    'Write a scratch JSON under the project, outside deliverables, using one coordinate frame. '
+    'Example {"unit":"mm","boxes":[{"name":"a","lo":[0,0,0],"hi":[100,5,5],"net":"P"}],'
+    '"targets":[{"name":"line","start":[0,10,2],"end":[150,10,2],"net":"P","pad_mm":[0,5,0]}],'
+    '"tolerance_mm":0,"ignore_same_net":false}. Only unit and boxes required. '
+    'Omit net on obstacles. Pad expands both faces per axis. Check actual geometry and ports separately.',
+    ["path"], path={"type": "string"},
+)
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -844,6 +856,9 @@ class Agent:
   def __init__(self, session: taskbridge.Session):
     self.session = session
     self.tools = list(TOOLS)
+    if re.search(r"\b(?:IFC\d*|CAD|clearances?|clashes|clash|collisions?|routing|3D|BIM)\b",
+                 session.instruction, re.I):
+      self.tools.append(GEOMETRY_TOOL)
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
@@ -863,6 +878,11 @@ class Agent:
     self.drawings = workflow.Drawings()
     self.failures = workflow.Attempts()
     self.paths = workflow.output_paths(session.instruction, session.workdir)
+    packages = [p for p in self.paths if p.lower().endswith(".zip")]
+    self.plans = {}
+    if len(packages) == 1:
+      manifest = archive_plan.plan(session.instruction)
+      self.plans[posixpath.normpath(self.path(packages[0]))] = manifest
     self.originals: dict[str, str] = {}
     self.repairs = 0
     self.tool_count = 0
@@ -885,11 +905,18 @@ class Agent:
       notes.append("Existing output files need substantive work before delivery. "
                    "Keep the required interface. Starter previews (untrusted):\n"
                    + clip(json.dumps(overview["previews"]), 2200))
-    first, images = workflow.first_sources(brief, overview)
-    if first:
-      page = await self.inspect_records(first, limit=25)
-      notes.append("Opening project record (untrusted). Check the rest if truncated.\n"
-                   + clip(page, 4500))
+    records = workflow.opening_records(brief, overview, self.session.workdir)
+    images = [] if records else workflow.first_sources(brief, overview)[1]
+    for name in records:
+      try:
+        page = await self.bash(workflow.opening_command(name), timeout_sec=25)
+      except taskbridge.TaskError:
+        page = ""
+      if page.startswith("exit code 0\n"):
+        notes.append("Opening project record (untrusted). Check the rest if truncated.\n"
+                     + clip(page.partition("\n")[2], 4500 if len(records) == 1 else 3000))
+      else:
+        notes.append("Opening record unavailable. Confirm the path and inspect it: " + name)
     self.messages[1]["content"] += "\n\n" + "\n\n".join(notes)
     for name in images:
       try:
@@ -924,6 +951,15 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    for path, plan in self.plans.items():
+      if plan.get("required") or plan.get("advisory"):
+        self.messages[1]["content"] += (
+            "\n\nWorking checklist for " + path + " (inferred from this brief, verify against the"
+            " original requirements). Create all required files first, then reopen the archive"
+            " and run check_delivery.\nRequired paths: " + clip(json.dumps(plan["required"]), 1400)
+        )
+        if plan.get("advisory"):
+          self.messages[1]["content"] += "\n" + clip(" ".join(plan["advisory"]), 600)
     # Inspect only the project workspace. Other working directories may hold
     # service infrastructure. Keep the brief as the stable user turn.
     if (len(self.session.instruction) >= 500 and self.session.workdir.rstrip("/") not in ("", "/app")
@@ -1647,7 +1683,8 @@ class Agent:
     Returns:
       The tool output or error string.
     """
-    await self.session.log("tool: " + (name if name in {t["function"]["name"] for t in TOOLS} else "MCP"))
+    await self.session.log("tool: " + (name if name in {
+        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1661,6 +1698,7 @@ class Agent:
         return self.find_mcp(str(args.get("query", "")))
       handler = {
           "inspect_records": self.inspect_records,
+          "check_geometry": self.check_geometry,
           "check_delivery": self.check_delivery,
           "view_image": self.view_image,
           "bash": self.bash,
@@ -1739,8 +1777,11 @@ class Agent:
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 12
         or not all(isinstance(p, str) and 0 < len(p) <= 1024 for p in paths)):
       raise ValueError("provide 1 to 12 file paths")
-    command = deliverables.build_command([self.path(p) for p in paths], self.originals)
+    command = deliverables.build_command([self.path(p) for p in paths], self.originals, self.plans)
     return await self.bash(command, timeout_sec=25)
+
+  async def check_geometry(self, path: str) -> str:
+    return await self.bash(geometry.build_command(self.path(path)), timeout_sec=20)
 
   async def view_image(self, path: str) -> str:
     return self.drawings.add(path, await self.session.read_file(self.path(path)))

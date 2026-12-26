@@ -26,16 +26,25 @@ def binary_hint(path: str) -> str:
   return ""
 
 
-def inspect_deliverables(paths, originals=None):
+def inspect_deliverables(paths, originals=None, plans=None):
   """Check named paths without executing code or extracting archive members."""
+  import csv
   import hashlib
+  import io
   import json
   import os
   from pathlib import Path
   import re
+  import resource
   import stat
   import xml.etree.ElementTree as ET
   import zipfile
+
+  # Bound recursive work when a package contains compressed Office files.
+  for key, bound in ((resource.RLIMIT_AS, 448 << 20), (resource.RLIMIT_CPU, 18)):
+    soft, hard = resource.getrlimit(key)
+    if soft == resource.RLIM_INFINITY or soft > bound:
+      resource.setrlimit(key, (bound, hard))
 
   def short(value, limit=160):
     text = " ".join(str(value).split())
@@ -79,7 +88,124 @@ def inspect_deliverables(paths, originals=None):
   for ext, spec in list(office.items()):
     office[ext[:-1] + "m"] = spec
 
-  def package(path, ext):
+  def read_xml(z, name):
+    raw = z.read(name)
+    if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
+      raise ValueError(f"unsupported XML declarations in {short(name)}")
+    return ET.fromstring(raw)
+
+  def workbook(z, sheets):
+    details = []
+    rows = errors = pending = 0
+    skipped = False
+    for sheet in sheets:
+      if z.getinfo(sheet).file_size > 6 << 20:
+        skipped = True
+        continue
+      root = read_xml(z, sheet)
+      used = 0
+      for row in root.iterfind(".//{*}row"):
+        populated = False
+        for cell in row.findall("{*}c"):
+          value = (cell.findtext("{*}v") or "").strip()
+          formula = cell.find("{*}f")
+          inline = any((t.text or "").strip() for t in cell.iterfind(".//{*}t"))
+          populated |= bool(value or formula is not None or inline)
+          pending += int(formula is not None and not value)
+          errors += int(cell.get("t") == "e" or (
+              formula is not None and "#REF!" in (formula.text or "").upper()))
+        used += int(populated)
+      rows += used
+      details.append(used)
+      del root
+    if not rows and not skipped and not any(n.startswith("xl/media/") for n in z.namelist()):
+      raise ValueError("workbook has no populated cells")
+    note = f"{len(sheets)} sheets, populated rows per inspected sheet={short(details, 120)}"
+    if skipped:
+      note += ", oversized sheet omitted"
+    if errors or pending:
+      note += f", review error cells={errors}, uncached formulas={pending}"
+    return note
+
+  def parse_table(raw, ext):
+    try:
+      text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+      return "encoding not UTF-8, check separately"
+    delimiter = "\t" if ext == ".tsv" else ","
+    rows = bad = 0
+    width = None
+    for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True):
+      if not any(cell.strip() for cell in row):
+        continue
+      width = width or len(row)
+      bad += int(len(row) != width)
+      rows += 1
+    if not rows:
+      raise ValueError("no values in table")
+    summary = f"{rows} rows, {width} initial columns"
+    if rows == 1:
+      summary += ", verify this is not just a header"
+    if bad:
+      summary += f", review {bad} row(s) with different widths"
+    return summary
+
+  def inspect_contents(z, names, plan):
+    required = plan.get("required", [])
+    lookup = set(names)
+    for prefix in plan.get("prefixes", []):
+      if names and all(name.startswith(prefix) for name in names):
+        required = [prefix + n for n in required]
+        break
+    missing = [n for n in required if n not in lookup]
+    errors, details = [], []
+    if missing:
+      errors.append("missing or empty at required path: " + short(missing, 520))
+      candidates = [n for n in names if any(n.endswith("/" + key) for key in missing)]
+      if candidates:
+        errors.append("check ZIP root: " + short(candidates, 240))
+    advisory = plan.get("advisory", [])
+    if advisory:
+      details.append("Confirm against brief: " + short(" ".join(advisory), 450))
+    budget = 48 << 20
+    for name in sorted(names, key=lambda n: n not in required):
+      kind = Path(name).suffix.lower()
+      if kind not in {*office, ".csv", ".tsv", ".json", ".pdf", ".ifc", ".dxf"}:
+        continue
+      item = z.getinfo(name)
+      label = short(name, 100)
+      if item.file_size > min(12 << 20, budget):
+        details.append(label + " omitted by size, verify separately")
+        continue
+      budget -= item.file_size
+      try:
+        data = z.read(item)
+        if not data.strip():
+          raise ValueError("empty content")
+        if kind in office:
+          info = package(io.BytesIO(data), kind)
+          details.append(f"{label}: {short(info, 210)}")
+        elif kind in (".csv", ".tsv"):
+          details.append(f"{label}: {parse_table(data, kind)}")
+        elif kind == ".json":
+          json.loads(data)
+        elif kind == ".pdf" and (not data.startswith(b"%PDF-") or b"%%EOF" not in data[-4096:]):
+          raise ValueError("bad PDF envelope")
+        elif kind == ".ifc" and (b"ISO-10303-21;" not in data[:4096]
+                                or b"END-ISO-10303-21;" not in data[-4096:]):
+          raise ValueError("bad IFC STEP envelope")
+        elif kind == ".dxf" and not data.startswith(b"AutoCAD Binary DXF"):
+          if b"SECTION" not in data[:4096].upper() or b"EOF" not in data[-4096:].upper():
+            details.append(label + " lacks expected DXF markers, verify separately")
+      except Exception as exc:
+        errors.append(f"{label}: {type(exc).__name__}: {short(exc)}")
+      if len(errors) >= 10:
+        break
+    if errors:
+      raise ValueError(short(" | ".join(errors), 1600))
+    return short(" | ".join(details), 1800) if details else ""
+
+  def package(path, ext, plan=None):
     with zipfile.ZipFile(path) as archive:
       members = archive.infolist()
       names, seen = [], set()
@@ -109,14 +235,17 @@ def inspect_deliverables(paths, originals=None):
           if archive.getinfo(part).file_size > 8 * 1024**2:
             summary += f" ({part} too large to parse)"
             continue
-          root = ET.fromstring(archive.read(part))
+          root = read_xml(archive, part)
           if root.tag.rsplit("}", 1)[-1] != expected:
             raise ValueError(f"invalid root element in {part}")
         if tag == "workbook":
           sheets = [n for n in names if re.fullmatch(r"xl/worksheets/[^/]+\.xml", n)]
           if not sheets:
             raise ValueError("workbook contains no worksheets")
-          summary = f"{len(sheets)} worksheet(s), " + summary
+          if total <= 64 << 20:
+            summary = workbook(archive, sheets) + ", " + summary
+          else:
+            summary = f"{len(sheets)} sheets, cell review skipped, " + summary
         if tag == "presentation":
           slides = [n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
           if not slides:
@@ -127,6 +256,10 @@ def inspect_deliverables(paths, originals=None):
           if not text and not any(n.startswith("word/media/") for n in names):
             raise ValueError("document has no text or embedded media")
           summary = f"document text={text!r}, " + summary
+      if ext == ".zip":
+        info = inspect_contents(archive, names, plan or {})
+        if info:
+          summary += " | " + info
       return summary
 
   def check(path):
@@ -146,7 +279,7 @@ def inspect_deliverables(paths, originals=None):
     ext = path.suffix.lower()
     prefix = f"{size} bytes, "
     if ext in office or ext in (".zip", ".ifczip", ".odt", ".ods", ".odp"):
-      return prefix + package(path, ext)
+      return prefix + package(path, ext, (plans or {}).get(key))
     with path.open("rb") as f:
       head = f.read(4096)
       f.seek(max(0, size - 4096))
@@ -198,7 +331,7 @@ def inspect_deliverables(paths, originals=None):
       detail = check(Path(name))
       rows.append(f"OK {short(name)!r} {detail}")
     except Exception as exc:
-      rows.append(f"FAIL {short(name)!r} {type(exc).__name__}: {short(exc)}")
+      rows.append(f"FAIL {short(name)!r} {type(exc).__name__}: {short(exc, 1800)}")
       failed = True
   print("CHECK FAILED" if failed else "CHECK OK")
   for row in rows:
@@ -206,9 +339,10 @@ def inspect_deliverables(paths, originals=None):
   return int(failed)
 
 
-def build_command(paths: list[str], originals: dict[str, str] | None = None) -> str:
+def build_command(paths: list[str], originals: dict[str, str] | None = None,
+                  plans: dict | None = None) -> str:
   """Send the checker and literal path strings, never task code, to Python."""
-  args = ([str(path) for path in paths], originals)
+  args = ([str(path) for path in paths], originals, plans)
   program = inspect.getsource(inspect_deliverables)
   program += f"\nraise SystemExit(inspect_deliverables(*{args!a}))"
   return "python3 -IBS -W ignore::SyntaxWarning -c " + shlex.quote(program)
