@@ -78,6 +78,30 @@ class Attempts:
     return f"\n[Repeated failure {n}] {tip}"
 
 
+def first_sources(brief, overview):
+  """Find a requested opening document or a complete, small drawing set."""
+  files = overview["files"]
+  first = re.search(
+      r"\bread\s+[`*\x22']*([\w.-]+\.(?:txt|md))[`*\x22']*(?:\s+there)?\s+first\b",
+      brief, re.I)
+  if first:
+    filename = first[1]
+    matches = [name for name in files if name == filename or (
+        name.endswith("/" + filename)
+        and (not overview["partial"] or name.rsplit("/", 1)[0] in brief)
+    )]
+    return (matches[0] if len(matches) == 1 else None), []
+  if overview["partial"] or not re.search(r"\b(?:drawings?|sheets?|plans?|PNGs?)\b", brief, re.I):
+    return None, []
+  images = [
+      name for name in files
+      if re.fullmatch(r"(?:inputs?|drawings?|sheets?)/[\w .()-]+\.(?:png|jpe?g|webp)", name, re.I)
+  ]
+  if len(images) > 8 or sum(files[i] for i in images) > 3 << 20:
+    return None, []
+  return None, images
+
+
 class Drawings:
   """Attach drawings after complete tool groups. Never persist binary data."""
 

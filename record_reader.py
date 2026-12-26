@@ -1,6 +1,7 @@
 """Read a bounded page of project records inside the task container."""
 
 import inspect
+import shlex
 
 
 def build_command(
@@ -12,15 +13,21 @@ def build_command(
   if not isinstance(query, str) or len(query) > 512:
     raise ValueError("query must be a string of at most 512 characters")
   args = (str(path), str(query), max(1, int(start)), min(100, max(1, int(limit))))
-  # Keep untrusted values inside escaped Python literals in a quoted heredoc.
-  return (
-      "python3 -IBS - <<'RECORD_READER_PY'\n"
-      + inspect.getsource(_read_records)
-      + f"\nraise SystemExit(_read_records(*{args!a}))\nRECORD_READER_PY\n"
-  )
+  return _command(args)
 
 
-def _read_records(path, query, start, limit):
+def overview_command(destinations: list[str]) -> str:
+  """Request a bounded, machine-readable inventory before the first action."""
+  return _command((".", "", 1, 38, destinations[:8]))
+
+
+def _command(args):
+  # Larger shell heredocs can require a writable temporary directory.
+  program = inspect.getsource(_read_records) + f"\nraise SystemExit(_read_records(*{args!a}))"
+  return "python3 -IBS -c " + shlex.quote(program)
+
+
+def _read_records(path, query, start, limit, destinations=None):
   """Self-contained task-side reader. Use only the standard library and Poppler."""
   import csv
   import os
@@ -71,6 +78,29 @@ def _read_records(path, query, start, limit):
         item = parent / name
         if visible(name) and not item.is_symlink() and item.is_file():
           yield str(item.relative_to(folder)), f"{item.stat().st_size} bytes"
+
+  def overview(folder):
+    import hashlib
+    import json
+    items, hashes, previews = {}, {}, {}
+    # Only explicit output paths inside the project can be starter files.
+    for name in destinations:
+      item = Path(name)
+      if (not item.is_absolute() or folder not in item.parents
+          or not all(visible(p) for p in item.relative_to(folder).parts)
+          or item.resolve() != item or not item.is_file() or item.stat().st_size > 8 << 20):
+        continue
+      data = item.read_bytes()
+      hashes[name] = hashlib.sha256(data).hexdigest()
+      if item.suffix.lower() in (".py", ".csv", ".json", ".md", ".txt"):
+        previews[name] = data[:1000].decode("utf-8", "replace")
+    partial = False
+    for label, size in inventory(folder):
+      if len(items) >= limit or len(label) > 512 or sum(map(len, items)) + len(label) > 4500:
+        partial = True
+        break
+      items[label] = int(size.split()[0])
+    print(json.dumps(dict(files=items, partial=partial, hashes=hashes, previews=previews)))
 
   def xml(archive, name):
     if archive.getinfo(name).file_size > 32 << 20:
@@ -193,6 +223,9 @@ def _read_records(path, query, start, limit):
 
   try:
     target = check_path()
+    if destinations is not None:
+      overview(target)
+      return 0
     needle = " ".join(query.casefold().split())
     matched = shown = used = 0
     print(f"Source {str(target)!r}")

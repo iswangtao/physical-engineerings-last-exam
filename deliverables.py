@@ -2,6 +2,7 @@
 
 import inspect
 import posixpath
+import shlex
 
 
 def binary_hint(path: str) -> str:
@@ -25,8 +26,9 @@ def binary_hint(path: str) -> str:
   return ""
 
 
-def inspect_deliverables(paths):
+def inspect_deliverables(paths, originals=None):
   """Check named paths without executing code or extracting archive members."""
+  import hashlib
   import json
   import os
   from pathlib import Path
@@ -137,6 +139,10 @@ def inspect_deliverables(paths):
     size = path.stat().st_size
     if not size:
       raise ValueError("empty file")
+    key = str(path)
+    if (originals and key in originals and size <= 8 << 20
+        and hashlib.sha256(path.read_bytes()).hexdigest() == originals[key]):
+      raise ValueError("unchanged starter file. Complete the requested work and save it here")
     ext = path.suffix.lower()
     prefix = f"{size} bytes, "
     if ext in office or ext in (".zip", ".ifczip", ".odt", ".ods", ".odp"):
@@ -200,11 +206,9 @@ def inspect_deliverables(paths):
   return int(failed)
 
 
-def build_command(paths: list[str]) -> str:
+def build_command(paths: list[str], originals: dict[str, str] | None = None) -> str:
   """Send the checker and literal path strings, never task code, to Python."""
-  names = ascii([str(path) for path in paths])
-  return (
-      "python3 -I -B -S -W ignore::SyntaxWarning - <<'PLE_CHECK_FILES'\n"
-      + inspect.getsource(inspect_deliverables)
-      + f"\nraise SystemExit(inspect_deliverables({names}))\nPLE_CHECK_FILES\n"
-  )
+  args = ([str(path) for path in paths], originals)
+  program = inspect.getsource(inspect_deliverables)
+  program += f"\nraise SystemExit(inspect_deliverables(*{args!a}))"
+  return "python3 -IBS -W ignore::SyntaxWarning -c " + shlex.quote(program)

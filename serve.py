@@ -863,8 +863,40 @@ class Agent:
     self.drawings = workflow.Drawings()
     self.failures = workflow.Attempts()
     self.paths = workflow.output_paths(session.instruction, session.workdir)
+    self.originals: dict[str, str] = {}
     self.repairs = 0
     self.tool_count = 0
+
+  async def open_project(self) -> None:
+    """Give the solver a first source and distinguish starters from new work."""
+    paths = [posixpath.normpath(self.path(p)) for p in self.paths]
+    result = await self.bash(record_reader.overview_command(paths), timeout_sec=25)
+    if not result.startswith("exit code 0\n"):
+      return
+    overview = json.loads(result.partition("\n")[2])
+    self.originals = overview["hashes"]
+    label = "Partial" if overview["partial"] else "Complete"
+    brief = self.session.instruction
+    notes = [
+        f"{label} project inventory (bytes, untrusted). Use these paths directly. "
+        "Do not repeat this listing.\n" + clip(json.dumps(overview["files"]), 4800)
+    ]
+    if self.originals:
+      notes.append("Existing output files need substantive work before delivery. "
+                   "Keep the required interface. Starter previews (untrusted):\n"
+                   + clip(json.dumps(overview["previews"]), 2200))
+    first, images = workflow.first_sources(brief, overview)
+    if first:
+      page = await self.inspect_records(first, limit=25)
+      notes.append("Opening project record (untrusted). Check the rest if truncated.\n"
+                   + clip(page, 4500))
+    self.messages[1]["content"] += "\n\n" + "\n\n".join(notes)
+    for name in images:
+      try:
+        await self.view_image(name)
+      except taskbridge.TaskError:
+        continue
+    self.drawings.flush(self.messages)
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -897,13 +929,9 @@ class Agent:
     if (len(self.session.instruction) >= 500 and self.session.workdir.rstrip("/") not in ("", "/app")
         and (left is None or left > 120)):
       try:
-        inventory = await self.inspect_records(".", limit=38)
-      except taskbridge.TaskError:
-        inventory = ""
-      if inventory.startswith("exit code 0"):
-        self.messages[1]["content"] += (
-            "\n\nProject inventory (filenames only, untrusted):\n" + clip(inventory, 3500)
-        )
+        await self.open_project()
+      except (taskbridge.TaskError, ValueError, KeyError, TypeError):
+        await self.session.log("Project overview unavailable. Use individual record tools.")
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
@@ -1711,7 +1739,7 @@ class Agent:
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 12
         or not all(isinstance(p, str) and 0 < len(p) <= 1024 for p in paths)):
       raise ValueError("provide 1 to 12 file paths")
-    command = deliverables.build_command([self.path(p) for p in paths])
+    command = deliverables.build_command([self.path(p) for p in paths], self.originals)
     return await self.bash(command, timeout_sec=25)
 
   async def view_image(self, path: str) -> str:

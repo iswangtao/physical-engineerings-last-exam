@@ -1,51 +1,25 @@
 # ple-build-agent
 
-A tool-calling agent harness for the Google **Physical Engineering's Last Exam (PLE)** competition.
-It is derived from the official `custom-openai` sample harness in
-[`google-research/ple`](https://github.com/google-research/ple) (Apache-2.0) and is submitted for
-`google-cloud/gemini-3.8-flash`.
+Engineering task harness for [Physical-Engineering’s Last Exam](https://www.kaggle.com/competitions/physical-engineerings-last-exam). The starting point was the [custom-openai sample](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai). The harness and its task bridge use the Apache License 2.0.
 
-## Repository layout
+## Execution
 
-| File | Purpose |
-|---|---|
-| `submission.yaml` | Entry declaration: `model_api: google-cloud/gemini-3.8-flash`, install and serve commands |
-| `serve.py` | Agent loop: tool definitions, streaming model calls, context compaction, deadline handling |
-| `taskbridge.py` | PLE WebSocket protocol (task session, exec/read/write/http tools, MCP client) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `LICENSE` | Apache-2.0 |
-| `artifacts/` | Dev-set outputs exported by `eval/run.py` plus `manifest.json` |
+`submission.yaml` selects `google-cloud/gemini-3.8-flash` for evaluation. The evaluator starts `serve.py` on `$PORT` with its own model endpoint and credentials. `harness.py` is an equivalent entry point. `taskbridge.py` relays file reads, writes, commands and the task's MCP calls through the evaluator. No other model, web tool or external service is needed.
 
-## How it works
+1. The agent inventories the project directory. If the brief explicitly calls for an opening text record, the agent looks for that record first. For a small set of drawings it can attach the sheets before the first model call. `record_reader.py` returns excerpts with page, line, paragraph or cell references. PDF text extraction uses Poppler when present. Spreadsheet formula caches can be stale.
+2. `workflow.py` groups tool failures by cause, retains the most recent drawing batches and identifies likely delivery paths from the brief. Image inputs follow the corresponding group of tool results. Context compaction keeps the original brief and recent observations.
+3. The agent writes and tests deliverables in the task container. `deliverables.py` guards direct text writes to binary formats. It checks paths, package structure, ZIP contents, selected signatures and syntax. For detected output files up to 8 MiB present at startup, it also flags unchanged contents. Failed checks can trigger up to two review prompts. Engineering validity still depends on the calculations and evidence. Remote records may require separate MCP verification.
 
-`serve.py` starts a WebSocket server on `0.0.0.0:$PORT`. For each task session it exposes four
-container tools (`bash`, `read_file`, `write_file` with append, `edit_file`) and, when a task
-provides MCP servers, either surfaces their tools directly as function tools or exposes
-`mcp_find` / `mcp_call` for large catalogs. Every model call is streamed; provider specific fields
-(Gemini thought signatures, Claude signed thinking blocks) are preserved across turns. Tool
-outputs are truncated head/tail, and long conversations are compacted by trimming old tool
-outputs and then summarizing older turns. Near the task deadline the harness interrupts the stream
-and asks the model for a final summary, which becomes the `done` frame's `final_message`.
+## Reproduction
 
-The model endpoint and credentials come from the evaluator's environment (`MODEL_BASE_URL`,
-`MODEL_API_KEY`, `MODEL_NAME`, plus provider-native variables); no keys live in the repository.
-
-## Local development run
-
-The competition only accepts `google-cloud/<id>` entries. For local runs without a Vertex AI
-project, this repository used a small local OpenAI-compatible proxy (`tools/ple_proxy.py` in the
-project workspace, not part of the submission) that serves the declared model name on a personal
-model endpoint and sets `MODEL_PROXY_URL` / `MODEL_PROXY_KEY`:
+The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.
 
 ```bash
-uv run python -m kit check ../entry --env-file ../local.env
-uv run python eval/run.py ../entry --env-file ../local.env
+uv run python -m kit validate ../entry
+uv run python -m kit build ../entry
+uv run python eval/run.py ../entry --env-file ../evaluation.env --trials 1
+uv run python -m kit artifacts ../entry
+uv run python -m kit check ../entry --env-file ../evaluation.env
 ```
 
-Dev-set artifacts in `artifacts/` were generated with a local open-weight model
-(Qwen3-14B-AWQ served by vLLM) behind that proxy, and the LLM judge for rubric tasks was the same
-local model; `submission.yaml` remained set to `google-cloud/gemini-3.8-flash` throughout.
-
-## License
-
-Apache License 2.0 — see `LICENSE`.
+Only export artifacts from the run being reported. For exploratory trials use `--no-export` and a new `--out` directory. A release needs the unpacked kit export with its original manifest and the corresponding code. A successful build alone establishes neither submission readiness nor a score.
