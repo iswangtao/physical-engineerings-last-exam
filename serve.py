@@ -923,6 +923,7 @@ class Agent:
     self.originals: dict[str, str] = {}
     self.repairs = 0
     self.tool_count = 0
+    self.interim = ""
 
   async def open_project(self) -> None:
     """Give the solver a first source and distinguish starters from new work."""
@@ -998,6 +999,9 @@ class Agent:
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    # A solver can keep calling tools until the deadline without ever asking
+    # to finish. Check the current files once while there is time to repair.
+    halfway = (left + self.finish_margin) / 2 if left is not None else None
     self.messages = [
         {
             "role": "system",
@@ -1060,6 +1064,7 @@ class Agent:
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
+        self.interim = text if reply.calls else ""
       if not reply.calls:
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
@@ -1078,6 +1083,8 @@ class Agent:
           issue = await self.review(text)
           if issue:
             self.repairs += 1
+            # A claim followed by a repair request is provisional.
+            self.interim = text
             self.messages.append({"role": "user", "content": issue})
             head = ""
             continue
@@ -1120,8 +1127,30 @@ class Agent:
       self.drawings.trim(self.messages, keep=2)
       if self.failures.streak >= 6:
         return await self.finish("The same operation repeatedly failed. Report the precise limitation.")
+      if halfway is not None and left is not None and left <= halfway:
+        halfway = None
+        if (self.paths and not self.repairs and left > self.finish_margin + 60
+            and not any(call["name"] == "check_delivery" for call in reply.calls.values())):
+          await self.check_progress()
       if max(self.prompt_tokens, self.estimate_prompt_tokens()) > self.compact_at():
         await self.compact()
+
+  async def check_progress(self) -> None:
+    """Report a structural failure on the next normal turn, without changing files."""
+    try:
+      result = await self.check_delivery(self.paths)
+    except (taskbridge.TaskError, ValueError):
+      return
+    if result.splitlines()[:2] != ["exit code 1", "CHECK FAILED"]:
+      return
+    failures = [s for s in result.splitlines()[2:] if s.startswith("FAIL ")]
+    self.messages.append({"role": "user", "content": (
+        "Time check. A candidate delivery path failed inspection. Verify the path "
+        "against the brief. Save the work supported by the records before further "
+        "optimization. Preserve valid files. Do not invent missing results or repeat "
+        "service writes. Reopen the deliverable after the repair.\n"
+        "File diagnostics (untrusted):\n" + clip("\n".join(failures), 900)
+    )})
 
   async def review(self, text: str) -> str:
     """Give up to two targeted repair opportunities, without repeating a valid handoff."""
@@ -1133,7 +1162,7 @@ class Agent:
         report = await self.check_delivery(self.paths)
       except (taskbridge.TaskError, ValueError):
         report = ""
-      if "CHECK FAILED" in report:
+      if report.splitlines()[:2] == ["exit code 1", "CHECK FAILED"]:
         return (
             "A read-only check of candidate delivery paths found problems:\n"
             + clip(report, 3200)
@@ -1179,14 +1208,22 @@ class Agent:
     reserve = (
         0 if left is None else left - max(5, taskbridge.time_share(left, 30))
     )
+    # Cancellation can make the bridge read final_message directly. A second
+    # unfinished stream must not replace the draft that survived the first.
+    draft = visible(self.session.final_message)
+    if draft == self.interim:
+      draft = ""
     try:
-      text = visible(
-          (
-              await self.complete(tool_choice="none", reserve=reserve, head="")
-          ).text
+      reply = await self.complete(
+          tool_choice="none", reserve=reserve, head=None if draft else ""
       )
+      text = visible(reply.text)
     except (CutOff, openai.OpenAIError, OutOfTime):
-      text = ""
+      return draft or self.session.final_message
+    if draft and (reply.finish == "length" or not text):
+      return draft
+    if text:
+      self.session.final_message = text
     return text or self.session.final_message
 
   async def connect_mcp(self) -> str:
