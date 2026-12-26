@@ -65,6 +65,10 @@ def preview(page, limit):
                + ", ".join(i + "=" + value for i, value in items[2:]))
     if len(summary) > limit // 2:
       summary = ""
+    else:
+      # Leave the project title and issue above the compact index. Full rows
+      # are available through inspect_records when the solver selects an item.
+      limit = min(limit, max(720, 2 * len(summary)))
   end = "\n[excerpt only, consult full record]"
   head = page[:max(0, limit-len(summary)-len(end))]
   return head.rsplit("\n", 1)[0] + summary + end
