@@ -239,18 +239,22 @@ def opening_records(brief, overview, workdir):
   return result
 
 
-def opening_command(name, limit=25):
-  """Open a relative text record without following unlisted links."""
+def opening_command(name, limit=25, *, brief_sha256=None):
+  """Open a relative text record and omit an exact copy of the supplied brief."""
   if not isinstance(name, str) or not _safe_name(name) or not name.lower().endswith((".md", ".txt")):
     raise ValueError("expected a visible project .md or .txt record")
-  args = (str(name), max(1, min(100, int(limit))))
+  if brief_sha256 is not None and (
+      type(brief_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", brief_sha256)):
+    raise ValueError("expected a lowercase SHA-256 hex digest")
+  args = (str(name), max(1, min(100, int(limit))), brief_sha256)
   code = (inspect.getsource(_project_dir) + "\n" + inspect.getsource(_read_opening)
           + f"\nraise SystemExit(_read_opening(*{args!a}))")
   return "python3 -IBS -c " + shlex.quote(code)
 
 
-def _read_opening(name, limit):
+def _read_opening(name, limit, brief_sha256=None):
   """Mirror record_reader line labels for a regular file opened by descriptor."""
+  import hashlib
   import os
   import stat
 
@@ -272,6 +276,9 @@ def _read_opening(name, limit):
     if len(data) > 1 << 20 or b"\0" in data:
       raise ValueError("expected a text record of at most 1 MiB")
     print(f"Source {name!r}")
+    if brief_sha256 is not None and hashlib.sha256(data).hexdigest() == brief_sha256:
+      print("[identical to supplied brief]")
+      return 0
     shown = used = 0
     for index, value in enumerate(data.decode("utf-8-sig", "replace").splitlines(), 1):
       if not value.strip():

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import posixpath
@@ -46,6 +47,7 @@ import deliverables
 import geometry
 import reconcile
 import record_reader
+import source_preview
 import table_contract
 import workflow
 
@@ -936,16 +938,37 @@ class Agent:
                    + clip(json.dumps(overview["previews"]), 2200))
     records = workflow.opening_records(brief, overview, self.session.workdir)
     images = [] if records else workflow.first_sources(brief, overview)[1]
+    digest = hashlib.sha256(brief.encode("utf-8")).hexdigest()
+    duplicate = False
     for name in records:
       try:
-        page = await self.bash(workflow.opening_command(name), timeout_sec=25)
+        page = await self.bash(workflow.opening_command(name, brief_sha256=digest), timeout_sec=25)
       except taskbridge.TaskError:
         page = ""
-      if page.startswith("exit code 0\n"):
+      if page.rstrip("\n") == f"exit code 0\nSource {name!r}\n[identical to supplied brief]":
+        duplicate = True
+        notes.append(f"Opening project record {name!r} is identical to the supplied brief.")
+      elif page.startswith("exit code 0\n"):
         notes.append("Opening project record (untrusted). Check the rest if truncated.\n"
                      + clip(page.partition("\n")[2], 4500 if len(records) == 1 else 3000))
       else:
         notes.append("Opening record unavailable. Confirm the path and inspect it: " + name)
+    if duplicate and len(records) == 1 and len(brief) >= 1500:
+      sources = source_preview.supporting(brief, overview, records[0])
+      if sources:
+        notes.append("Project excerpts (untrusted). Verify issue dates and identifiers against "
+                     "the drawings and governing documents before using any values.")
+        limit = min(1800, (len(brief) - 450) // len(sources))
+        for name in sources:
+          left = self.session.time_left()
+          if left is not None and left <= 120:
+            break
+          try:
+            page = await self.bash(workflow.opening_command(name, 45), timeout_sec=25)
+          except taskbridge.TaskError:
+            continue
+          if page.startswith("exit code 0\n"):
+            notes.append(source_preview.preview(page.partition("\n")[2], limit))
     self.messages[1]["content"] += "\n\n" + "\n\n".join(notes)
     for name in images:
       try:
