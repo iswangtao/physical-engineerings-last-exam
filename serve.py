@@ -54,6 +54,7 @@ import reconcile
 import record_reader
 import source_preview
 import table_contract
+import text_redirect
 import workflow
 
 MODEL = os.environ.get("MODEL_NAME", "")
@@ -1900,6 +1901,13 @@ class Agent:
         return clip(await server.call(t["name"], args, self.drawings))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
+      if name == "bash" and (note := text_redirect.hint(args.get("command"))):
+        repair = ""
+        if self.package and ".zip is a binary format" in note:
+          repair = " Use pack_delivery after checking the member files."
+        elif self.new_report and ".docx is a binary format" in note:
+          repair = " Use write_report for a new Word document."
+        return "error: command skipped. " + note + repair
       handler = {
           "inspect_records": self.inspect_records,
           "check_geometry": self.check_geometry,
@@ -1995,7 +2003,8 @@ class Agent:
     """Refresh the declared archive only on an explicit request."""
     if not self.package:
       return "error: no fixed package plan for this project"
-    result = await self.bash(packing.command(*self.package, source), timeout_sec=30)
+    plan = self.plans[posixpath.normpath(self.path(self.paths[0]))]
+    result = await self.bash(packing.command(*self.package, source, plan), timeout_sec=30)
     if not result.startswith("exit code 0\n"):
       return result
     return await self.check_delivery(self.paths)

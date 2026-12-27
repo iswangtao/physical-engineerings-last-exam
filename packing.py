@@ -2,6 +2,7 @@
 import inspect
 import re
 import shlex
+from deliverables import inspect_deliverables, parse_table
 
 
 def valid_path(value):
@@ -20,7 +21,9 @@ def validate(target, names, source):
     raise ValueError("use distinct filenames at the archive root")
 
 
-def build(target, names, source):
+def build(target, names, source, plan):
+  from contextlib import redirect_stdout
+  import io
   import os
   import secrets
   import stat
@@ -72,7 +75,7 @@ def build(target, names, source):
 
   parent, _, leaf = target.rpartition("/")
   dest = directory(parent, create=True)
-  tmp = ".pack-" + secrets.token_hex(12)
+  tmp = ".pack-" + secrets.token_hex(12) + ".zip"
   try:
     try:
       old = regular(dest, leaf)
@@ -80,6 +83,7 @@ def build(target, names, source):
       old = None
     if old is not None:
       with old, zipfile.ZipFile(old) as z:
+        prior = os.fstat(old.fileno())
         if (len(z.infolist()) != len(names) or set(z.namelist()) != set(names)
             or sum(m.file_size for m in z.infolist()) > limit
             or any(stat.S_ISLNK(m.external_attr >> 16) for m in z.infolist()) or z.testzip()):
@@ -95,7 +99,22 @@ def build(target, names, source):
         with zipfile.ZipFile(output) as check:
           if check.namelist() != sorted(files) or any(check.read(n) != files[n] for n in names):
             raise ValueError("package verification failed")
-      os.replace(tmp, leaf, src_dir_fd=dest, dst_dir_fd=dest)
+      if old is not None:
+        staged = os.path.join(parent, tmp)
+        report = io.StringIO()
+        with redirect_stdout(report):
+          failed = inspect_deliverables([staged], plans={staged:plan})
+        if failed:
+          print(report.getvalue().replace(staged, "proposed ZIP"), end="")
+          print("Previous archive retained. Check the source files against the brief before repacking.")
+          raise SystemExit(1)
+        now = os.stat(leaf, dir_fd=dest, follow_symlinks=False)
+        if (not os.path.samestat(prior, now) or prior.st_ctime_ns != now.st_ctime_ns
+            or prior.st_size != now.st_size):
+          raise ValueError("destination changed while checking the new archive")
+        os.replace(tmp, leaf, src_dir_fd=dest, dst_dir_fd=dest)
+      else:
+        os.link(tmp, leaf, src_dir_fd=dest, dst_dir_fd=dest, follow_symlinks=False)
     finally:
       try:
         os.unlink(tmp, dir_fd=dest)
@@ -106,7 +125,14 @@ def build(target, names, source):
   print("Packed and reopened", len(names), "files at", target)
 
 
-def command(target, names, source):
+def command(target, names, source, plan=None):
   validate(target, names, source)
-  code = inspect.getsource(build) + f"\nbuild({target!r}, {names!r}, {source!r})\n"
+  plan = plan or {"required": names}
+  if plan.get("required") != names:
+    raise ValueError("package list differs from the original plan")
+  code = (inspect.getsource(parse_table) + "\n"
+          + inspect.getsource(inspect_deliverables) + "\n"
+          + inspect.getsource(build) + f"\nbuild({target!r}, {names!r}, {source!r}, {plan!a})\n")
+  if len(code.encode())>90000:
+    raise ValueError("check this package manually before replacing it")
   return "python3 -IBS -c " + shlex.quote(code)
