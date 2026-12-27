@@ -1025,6 +1025,7 @@ class Agent:
     self.root_writes = {}
     self.member_writes = {}
     self.writes_after_pack = None
+    self.pack_request = None
     self.package_reviewed = False
     self.last_checklist_note = None
     self.row_tables = {}
@@ -2104,6 +2105,7 @@ class Agent:
     Returns:
       The tool output or error string.
     """
+    pending,self.pack_request = self.pack_request,None
     await self.session.log("tool: " + (name if name in {
         t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, REGISTER_TOOL,
                                         PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL, SITE_TOOL]} else "MCP"))
@@ -2149,11 +2151,20 @@ class Agent:
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
-      return (
-          clip(await handler(**args))
-          if handler
-          else f"error: there is no tool named {name}"
-      )
+      if not handler:
+        return f"error: there is no tool named {name}"
+      result = await handler(**args)
+      if (pending and name in ("write_file","write_table","write_workbook")
+          and not args.get("append") and self.member_writes
+          and not result.startswith(("error:","exit code "))):
+        source,missing,receipts = pending
+        location,digest = self.member_writes.get(missing,(None,None))
+        if (location==source and digest and posixpath.basename(args.get("path",""))==missing):
+          left = self.session.time_left()
+          if left is None or left>self.finish_margin+3:
+            report = await self.complete_pack(source,{**receipts,missing:digest})
+            result = report+"\nLast write: "+result.splitlines()[0]
+      return clip(result)
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -2421,9 +2432,16 @@ class Agent:
       plan = {**plan, "required": names}
     elif report is not None:
       return "error: this checklist has no report selection"
+    self.pack_request = None
     command = packing.command(target, names, source, plan, self.root_writes, self.member_writes)
     result = await self.bash(command, timeout_sec=30)
     if not result.startswith("exit code 0\n"):
+      result,request = packing.retry_request(result,target,names,source,self.member_writes)
+      if request and not self.report_files and self.writes_after_pack is None:
+        self.pack_request = request
+        result += ("\nIf your next tool call writes the missing file in full here, "
+                   "this request will try once to create and check a new ZIP. "
+                   "Any other call cancels that retry.")
       if "ZIP unchanged. Checked " in result and "Missing" in result:
         result += self.checklist_note(repair=True)
       if self.format_note and not self.format_reminder and ("Missing" in result or "Blank" in result):
@@ -2444,6 +2462,23 @@ class Agent:
       report += ("\nPacked verified files from both project root and destination. "
                  "For revisions, collect all files in one folder and specify that source.")
     return report
+
+  async def complete_pack(self,source,hashes):
+    """Complete the preceding explicit request once, without replacing a file."""
+    target,names = self.package
+    plan = self.plans[posixpath.normpath(self.path(target))]
+    command = packing.command(target,names,source,plan,expected=hashes)
+    result = await self.bash(command,timeout_sec=30)
+    if not result.startswith("exit code 0\nPacked and reopened "):
+      return ("Could not confirm packing. Inspect the files and use pack_delivery again.\n"
+              + result.partition("\nPACK_SNAPSHOT ")[0])
+    self.writes_after_pack = set()
+    self.package_reviewed = False
+    check = await self.check_delivery(self.paths)
+    for path in self.workbooks:
+      check += self.pending_sheets(path)
+    return (f"Completed previous pack_delivery at {target}. Repack explicitly after changes.\n"
+            + check)
 
   async def check_delivery(self, paths: list[str]) -> str:
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 12
