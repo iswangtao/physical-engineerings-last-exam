@@ -1,4 +1,4 @@
-"""Measure plotted symbols in an explicit drawing region. All pixels stay in the task."""
+"""Measure plotted symbols inside a drawing region. All pixels stay in the task."""
 import inspect
 import json
 import re
@@ -14,6 +14,68 @@ def sources(brief, inventory):
           if workflow._safe_name(name) and name.lower().endswith((".png", ".jpg", ".jpeg"))
           and not re.search(r"(^|/)(outputs?|submissions?)(/|$)", name, re.I)
           and 0 < size <= 12 << 20}
+
+
+def first_pair(brief, inventory):
+  """Choose one example sheet for a symbol takeoff in a complete inventory."""
+  if (inventory.get("partial", True)
+      or not re.search(r"\b(?:take[- ]?off|count|quantit(?:y|ies)|enumerate)\b", brief, re.I)
+      or not re.search(r"\bsymbols?\s+legends?\b|\blegend\s+of\s+symbols\b", brief, re.I)):
+    return
+  families = set(re.findall(
+      r"\b(device|fixture|lighting|outlet|receptacle|detector|equipment|power)s?\s+plans?\b",
+      brief.lower()))
+  if not families:
+    return
+  catalog = sources(brief, inventory)
+  labels = {}
+  for name in catalog:
+    parent, _, leaf = name.rpartition("/")
+    if re.search(r"(?:^|[/_. -])(?:archive|draft|example|obsolete|old|superseded)(?:[/_. -]|$)", name, re.I):
+      continue
+    tag = re.match(r"([a-z]{1,3})[-_. ]?(\d{1,5})[-_. ]", leaf.lower())
+    if tag:
+      labels[name] = (parent, tag[1], int(tag[2]), set(re.findall("[a-z]+", leaf.lower())))
+  legends = [name for name, (*_, words) in labels.items() if words & {"legend", "legends"}]
+  if len(legends) != 1:
+    return
+  legend = legends[0]
+  group = labels[legend][:2]
+  plans = []
+  for name, (folder, prefix, number, words) in labels.items():
+    if ((folder, prefix) == group and "plan" in words and name != legend
+        and not words & {"details", "detail", "enlarged", "sheetset", "demolition", "existing"}
+        and families & {word.removesuffix("s") for word in words}):
+      plans.append((number, name))
+  plans.sort()
+  if plans and (len(plans) == 1 or plans[0][0] != plans[1][0]):
+    return legend, plans[0][1]
+
+
+def field_note(pair, report):
+  """Keep native anchors for review without adding any quantities to the estimate."""
+  if not report.get("suggested") or report.get("truncated", True):
+    return
+  hits = report.get("candidates_row_x_y_dice_optional_alternative", [])
+  if not 1 <= len(hits) <= 48:
+    return
+  groups = {}
+  centers = {row: [x, y] for row, *_, x, y in report["references_row_box_anchor"]}
+  for row, x, y, score, *other in hits:
+    groups.setdefault(row, []).append(f"{x},{y}" + ("?" if other else ""))
+  lines = []
+  for row, marks in sorted(groups.items()):
+    x, y = centers[row]
+    lines.append(f"Legend row {row} at {x},{y} -> " + "  ".join(marks))
+  return (
+      f"One sheet sampled (untrusted). Compare {pair[0]} with {pair[1]}.\n"
+      f"Suggested view {report['region']} on {report['plan_size']}. "
+      "All x,y in original pixels from top left. Row numbers follow the inferred legend column. "
+      "Plan candidates have foreground Dice >= 0.85. ? means a competing peak.\n"
+      + "\n".join(lines)
+      + "\nUse view_image to identify each mark and verify scale and boundaries. Solid shapes can "
+      "match unrelated ink. Never use these as totals. Inspect the other plans, enlarged views, "
+      "keyed notes and later changes. Missing marks do not prove zero.")
 
 
 def command(sources, legend, plan, region=None, boxes=None, exclude=None, cutoff=0.85):
@@ -95,6 +157,107 @@ def measure(legend, plan, region, boxes, exclude, cutoff):
         mask &= rgb[:,:,3]>200
       return mask
 
+  def propose(dark):
+    """Suggest one inspection ROI for an upright framed drawing with a right-hand title block."""
+    import numpy as np
+    def reject(reason):
+      return {"region": None, "review": reason}
+    def runs(mask):
+      return np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1,2).tolist()
+    if not isinstance(dark, np.ndarray) or dark.dtype != bool or dark.ndim != 2:
+      raise ValueError("expected a two-dimensional boolean ink mask")
+    h,w=dark.shape
+    if min(w,h)<400 or max(w,h)>36000 or h*w>36000000:
+      return reject("Unsupported sheet dimensions.")
+    # Frame rulings span nearly the whole sheet. Dark pixels only, as in symbol matching.
+    gutter=max(2,round(min(h,w)*.003))
+    xbands=runs(dark.sum(0)>.83*h)
+    ybands=runs(dark.sum(1)>.83*w)
+    if len(xbands)!=3 or len(ybands)!=2:
+      return reject("No unique framed body and title strip.")
+    left,divider,right=xbands
+    top,bottom=ybands
+    x,y=left[1]+gutter,top[1]+gutter
+    stop,end=divider[0]-gutter,bottom[0]-gutter
+    if stop-x<.55*w or end-y<.60*h or not .04*w<right[0]-divider[1]<.25*w:
+      return reject("Frame geometry is ambiguous.")
+    # A break in the divider or an empty strip makes the sheet orientation uncertain.
+    strip=dark[y:end,divider[1]:right[0]]
+    border=dark[y:end,divider[0]:divider[1]]
+    if (not strip.size or border.any(axis=1).mean()<.98
+        or len(runs(strip.mean(1)>.75))<2):
+      return reject("Unconfirmed title block.")
+    pane=dark[y:end,x:stop]
+    height,width=pane.shape
+    # A single long horizontal rule underneath the view. Split rules suggest multiple details.
+    lines=[]
+    for a,b in runs(pane.sum(1)>.50*width):
+      if a<.30*height:
+        continue
+      row=a+int(pane[a:b].sum(1).argmax())
+      bars=[(i,j) for i,j in runs(pane[row]) if j-i>=.10*width]
+      if not bars or bars[0][0]>.05*width:
+        continue
+      if len(bars)>1:
+        return reject("Segmented rules suggest several views.")
+      if bars[0][1]-bars[0][0]>.55*width:
+        lines.append((row,bars[0][1]))
+    if len(lines)!=1:
+      return reject("No unique long view rule.")
+    row,col=lines[0]
+    body=pane[:row-gutter,:col]
+    # Include dashed match lines. Confirm each extreme covers most edge segments.
+    xs=np.flatnonzero(body.sum(0)>.40*body.shape[0])
+    if xs.size<2 or xs[-1]-xs[0]<.25*col:
+      return reject("Missing widely spaced vertical edges.")
+    l,r=int(xs[0]),int(xs[-1])+1
+    ys=np.flatnonzero(body[:,l:r].sum(1)>.40*(r-l))
+    if ys.size<2 or ys[-1]-ys[0]<.45*row:
+      return reject("Missing widely spaced horizontal edges.")
+    t,b=int(ys[0]),int(ys[-1])+1
+    box=body[t:b,l:r]
+    support=[sum(int(np.mean(part)>.15) for part in np.array_split(edge,10))
+        for edge in (box[:,0],box[0],box[:,-1],box[-1])]
+    if min(support)<8:
+      return reject("Discontinuous perimeter. Check boundaries.")
+    if (box.mean()>.12 or not box[box.shape[0]//10:-box.shape[0]//10,box.shape[1]//10:-box.shape[1]//10].any()
+        or max(len(runs(box.mean(axis)>.85)) for axis in (0,1))>=8):
+      return reject("Empty, dense or table-like view.")
+    # Parallel partitions spanning the view can indicate a table or separate panels.
+    if box.size>14000000:
+      return reject("Use a smaller area.")
+    for axis in (0,1):
+      profile=box.mean(axis)
+      inset=max(2,round(len(profile)*.02))
+      partitions=runs(profile[inset:-inset]>.85)
+      if len(partitions)>=2 and any(end-start>inset for start,end in runs(profile==0)):
+        return reject("Blank gutter between panels. Inspect views separately.")
+    # Require distinct islands of interior ink away from axes and outer edges.
+    from scipy import ndimage
+    labels,total=ndimage.label(box,np.ones((3,3)))
+    if total>100000:
+      return reject("Dense or noisy view.")
+    counts=np.bincount(labels.ravel())
+    counts[0]=0
+    counts[labels[[0,-1]]]=0
+    counts[labels[:,[0,-1]]]=0
+    distinct=0
+    for index,slices in enumerate(ndimage.find_objects(labels),1):
+      if counts[index]<4:
+        continue
+      dy,dx=(s.stop-s.start for s in slices)
+      if min(dx,dy)>=max(2,.004*min(box.shape)) and max(dx,dy)<=4*min(dx,dy):
+        distinct+=1
+        if distinct==2:
+          break
+    if distinct<2:
+      return reject("Too few separate interior marks.")
+    pad=max(2,round(.01*min(r-l,b-t)))
+    region=[max(x,x+l-pad),max(y,y+t-pad),x+min(col,r+pad),y+min(row-gutter,b+pad)]
+    return {"region":region,"view_rule":[x,y+row,x+col],"bounds":[x+l,y+t,x+r,y+b],
+        "support":support,"ink":round(float(box.mean()),6),
+        "review":"Inspect this suggested region. Check walls, match lines, notes and other views."}
+
   def regular_column(mask):
     labeled,n=ndimage.label(mask,np.ones((3,3)))
     require(n<=100000, "dense legend, supply individual boxes")
@@ -141,6 +304,7 @@ def measure(legend, plan, region, boxes, exclude, cutoff):
   report=dict(plan_size=[width,height],legend_size=list(reference.shape[::-1]),
               units="native pixels from top left, right and bottom excluded",
               selection="manual boxes" if boxes else "inferred regular column, verify row identities")
+  auto=boxes is None and region is None
   if boxes is None:
     inferred=regular_column(reference)
     if len(inferred)!=1:
@@ -159,6 +323,15 @@ def measure(legend, plan, region, boxes, exclude, cutoff):
     require(left<=cx<right and top<=cy<bottom, "center each legend patch on a symbol")
     shapes.append([i,left,top,right,bottom,cx,cy])
   report["references_row_box_anchor"]=shapes
+  if auto and drawing.shape==reference.shape:
+    view=propose(drawing)
+    if not view["region"]:
+      report["review"]=view["review"]+" Supply an explicit region."
+      return report
+    x,y,r,b=view["region"]
+    if (r-x)*(b-y)*len(shapes)<=220000000:
+      region=view["region"]
+      report["suggested"]=view
   if not region:
     report["review"]="Check same plotted scale, orientation and dark ink. Supply a work region to search."
     return report

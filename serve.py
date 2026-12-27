@@ -354,7 +354,7 @@ ROW_TOOL = tool(
 SYMBOL_TOOL = tool(
     "locate_symbols",
     "Compare a drawing legend against a plan at the same printed size. Use view_image to verify "
-    "the symbols and match lines. Omit region to get native sizes and proposed legend rows. "
+    "the symbols and match lines. Omit region and boxes for native sizes, legend rows and a search if a single view is clear. "
     "To search, provide the work area in original pixels [left,top,right,bottom], origin upper left, "
     "right and bottom excluded. Results are candidates for visual review. Never total them directly.",
     ["legend", "plan"],
@@ -1084,12 +1084,13 @@ class Agent:
         self.rasters = images_by_name
         self.tools.append(SYMBOL_TOOL)
         notes.append("Read the legend and a plan with view_image. For equal plotted sizes, "
-                     "use locate_symbols(legend, plan) for native dimensions, then give a region "
+                     "use locate_symbols(legend, plan) for native dimensions, and suggested matches. Specify a region "
                      "bounded by the match lines. Exclude titles, arrows and reference areas. "
                      "Verify candidates on the sheet. Apply revisions and undrawn requirements separately.")
     images = [] if records else workflow.first_sources(brief, overview)[1]
     digest = hashlib.sha256(brief.encode("utf-8")).hexdigest()
     duplicate = False
+    opened = 0
     for name in records:
       try:
         page = await self.bash(workflow.opening_command(name, brief_sha256=digest), timeout_sec=25)
@@ -1097,8 +1098,10 @@ class Agent:
         page = ""
       if page.rstrip("\n") == f"exit code 0\nSource {name!r}\n[identical to supplied brief]":
         duplicate = True
+        opened += 1
         notes.append(f"Opening project record {name!r} is identical to the supplied brief.")
       elif page.startswith("exit code 0\n"):
+        opened += 1
         notes.append("Opening project record (untrusted). Check the rest if truncated.\n"
                      + clip(page.partition("\n")[2], 4500 if len(records) == 1 else 3000))
       else:
@@ -1119,6 +1122,20 @@ class Agent:
             continue
           if page.startswith("exit code 0\n"):
             notes.append(source_preview.preview(page.partition("\n")[2], limit))
+    if self.rasters and records and opened == len(records):
+      left = self.session.time_left()
+      if left is None or left > self.finish_margin + 180:
+        pair = plan_symbols.first_pair(brief, overview)
+        if pair:
+          try:
+            sample = await self.locate_symbols(*pair)
+            if sample.startswith("exit code 0\n") and len(sample) < 24000:
+              report = json.loads(sample.partition("\n")[2])
+              note = plan_symbols.field_note(pair, report)
+              if note and len(note) <= 1800:
+                notes.append(note)
+          except (taskbridge.TaskError, ValueError, TypeError, KeyError, AttributeError):
+            pass
     self.messages[1]["content"] += "\n\n" + "\n\n".join(notes)
     for name in images:
       try:
