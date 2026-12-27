@@ -1,4 +1,5 @@
 """Probe optional task-side libraries for deliverables specified by a package checklist."""
+import re
 import shlex
 
 
@@ -28,6 +29,16 @@ FORMATS = {
 
 def requested(members):
   return [ext for ext in FORMATS if any(path.lower().endswith(ext) for path in members)]
+
+
+def extensions(plan):
+  """An uncertain number of members need not imply an uncertain file format."""
+  names = list(plan.get("required", ()))
+  for hint in plan.get("advisory", ()):
+    match = re.fullmatch(r"Expand ([\w.-]+) for \w+ in \{[\w ,.-]{1,150}\}", hint)
+    if match:
+      names.append(match[1])
+  return requested(names)
 
 
 def command(extensions):
