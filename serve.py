@@ -2235,6 +2235,10 @@ class Agent:
         detail += "\n" + title + ": " + ", ".join(fields["columns"])
         if fields["keys"]:
           detail += " | keep keys " + json.dumps(fields["keys"])
+        if "example_choices" in fields:
+          detail += " | Replace the example row on the first write. Complete every field."
+          if fields["example_choices"]:
+            detail += " Choose one per row " + json.dumps(fields["example_choices"])
       if len(detail) + sum(map(len,hints)) <= 3800:
         hints.append(detail)
         selected[name] = info

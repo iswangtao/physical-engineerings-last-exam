@@ -53,6 +53,26 @@ def process(members, update):
       rows.pop()
     return rows
 
+  def example_row(headers, rows):
+    """A single row of bracketed instructions may also specify one header choice."""
+    if len(rows) != 1 or len(headers) < 3:
+      return None
+    labels, choices = 0, {}
+    for heading, value in zip(headers, rows[0]):
+      if not isinstance(value, str) or len(value) > 128:
+        return None
+      text = value.strip()
+      if re.fullmatch(r"<[A-Za-z][^<>\r\n]*>", text):
+        labels += 1
+        continue
+      options = re.fullmatch(r"([A-Za-z]{1,24}) +or +([A-Za-z]{1,24})", text, re.I)
+      if not options or choices or options[1].casefold() == options[2].casefold():
+        return None
+      if re.sub(r"\s+", "", heading).casefold() != "/".join(options.groups()).casefold():
+        return None
+      choices[heading] = list(options.groups())
+    return choices if labels >= 3 else None
+
   def template(name):
     stem = name[:-5].casefold()
     options = {s + ".xlsx" for s in (stem, stem+"_template", "template_"+stem)}
@@ -85,7 +105,8 @@ def process(members, update):
       require(all(isinstance(h, str) and h.strip() and len(h) <= 128 for h in headers)
               and len({h.casefold().strip() for h in headers}) == len(headers), "ambiguous headers")
       keys = []
-      if rows:
+      choices = example_row(headers, rows)
+      if rows and choices is None:
         width = next((i for i,v in enumerate(rows[0]) if v is None), len(headers))
         require(0 < width < len(headers), "populated worksheet")
         for row in rows:
@@ -95,6 +116,8 @@ def process(members, update):
                   "only unique leading labels are supported")
           keys.append(key)
       schema[ws.title] = {"columns": headers, "keys": keys}
+      if choices is not None:
+        schema[ws.title]["example_choices"] = choices
     return data, wb, {"template": found[0], "sha": digest(data), "sheets": schema}
 
   def validate(row, columns):
@@ -225,6 +248,12 @@ def process(members, update):
       require(isinstance(rows, list) and 1 <= len(rows) <= 4000, "provide 1 to 4000 rows")
       for row in rows:
         validate(row, columns)
+        if "example_choices" in fields:
+          require(None not in row, "supply values for every field replacing the example row")
+          for heading, options in fields["example_choices"].items():
+            item_value = row[columns.index(heading)]
+            require(isinstance(item_value, str) and item_value.casefold() in
+                    {value.casefold() for value in options}, "choose one listed value for " + heading)
       ws = wb[title]
       if keys:
         width = len(keys[0])
@@ -248,6 +277,10 @@ def process(members, update):
             require(cell.data_type not in ("e", "f"), "invalid cell value")
       require(values(ws)[1:] == [tuple(x["formula"] if isinstance(x, dict) else x for x in r)
                                  for r in rows], "cell conversion failed")
+    if not previous:
+      require(all("example_choices" not in item or title in touched
+                  for title, item in info["sheets"].items()),
+              "replace every sheet containing an example row in the first write")
     buffer = io.BytesIO()
     wb.save(buffer)
     raw = buffer.getvalue()
