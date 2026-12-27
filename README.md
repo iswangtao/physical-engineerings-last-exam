@@ -27,6 +27,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 13. The bash tool checks a limited set of literal text redirects to binary formats before dispatch. Use the appropriate document or archive tool instead. Dynamic paths, complex pipelines and arbitrary scripts still require inspection.
 
+14. For a constraint register, use `check_register` on a CSV, TSV, XLSX or XLSM file. For an archived table supply the ZIP path and `member`. Specify the sheet and header row when needed. The check reports missing fields, repeated entries and different numerical values under the same document, clause, scope, units and context. Optional `references` are document and clause pairs from the calculation or memo. A match only confirms that the pair appears in the register. Verify the original wording, effective revision, unit conversions and scope against the source documents.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

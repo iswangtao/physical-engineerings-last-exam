@@ -52,6 +52,7 @@ import memo
 import packing
 import reconcile
 import record_reader
+import registry
 import source_preview
 import table_contract
 import text_redirect
@@ -312,6 +313,16 @@ TABLE_TOOL = tool(
     'Optional ZIP member, sheet, header row (1-based). Sum one column or products of two, '
     'omit values for counts. Use plain decimals in common units. Check formula caches. Default absolute tolerance 0.',
     ["tables"], tables={"type": "array", "items": _TABLE}, tolerance={"type":"number"},
+)
+REGISTER_TOOL = tool(
+    "check_register",
+    "Review a CSV, TSV, XLSX or XLSM register for blanks, duplicates and possible conflicting values "
+    "for the same clause and scope. Optional references are exact document/clause pairs to find in the "
+    "register. Verify applicability and units in the originals. Header row starts at 1. Use member for ZIPs.",
+    ["path"], path={"type":"string"}, member={"type":"string"}, sheet={"type":"string"},
+    header={"type":"integer"}, references={"type":"array", "items":{
+        "type":"object", "required":["document","clause"],
+        "properties":{"document":{"type":"string"}, "clause":{"type":"string"}}}},
 )
 REPORT_TOOL = tool(
     "write_report",
@@ -912,6 +923,8 @@ class Agent:
     if re.search(r"\b(?:csv|tsv|xls[xm]|workbooks?|spreadsheets?|takeoffs?|bills? of materials)\b",
                  session.instruction, re.I):
       self.tools.append(TABLE_TOOL)
+    if registry.enabled(session.instruction) and len(self.tools) < MAX_TOOLS:
+      self.tools.append(REGISTER_TOOL)
     if re.search(r"\b(?:IFC\d*|CAD|clearances?|clashes|clash|collisions?|routing|3D|BIM)\b",
                  session.instruction, re.I):
       self.tools.append(GEOMETRY_TOOL)
@@ -1889,7 +1902,8 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log("tool: " + (name if name in {
-        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, PACK_TOOL, ROW_TOOL, REPORT_TOOL]} else "MCP"))
+        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, REGISTER_TOOL,
+                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1912,6 +1926,7 @@ class Agent:
           "inspect_records": self.inspect_records,
           "check_geometry": self.check_geometry,
           "check_tables": self.check_tables,
+          "check_register": self.check_register,
           "check_delivery": self.check_delivery,
           "pack_delivery": self.pack_delivery,
           "write_table": self.write_table,
@@ -2023,6 +2038,15 @@ class Agent:
 
   async def check_geometry(self, path: str) -> str:
     return await self.bash(geometry.build_command(self.path(path)), timeout_sec=20)
+
+  async def check_register(self, path: str, member: str | None = None, sheet: str | None = None,
+                           header: int = 1, references: list[dict] | None = None) -> str:
+    if REGISTER_TOOL not in self.tools:
+      raise ValueError("no register requested")
+    if not isinstance(path, str) or not path.strip():
+      raise ValueError("provide the register path")
+    command = registry.build_command(self.path(path), member, sheet, header, references)
+    return await self.bash(command, timeout_sec=25)
 
   async def check_tables(self, tables: list[dict], tolerance: float = 0) -> str:
     if not isinstance(tables, list) or len(tables) != 2:
