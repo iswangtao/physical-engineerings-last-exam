@@ -21,8 +21,9 @@ def validate(target, names, source):
     raise ValueError("use distinct filenames at the archive root")
 
 
-def build(target, names, source, plan):
+def build(target, names, source, plan, root_writes=None):
   from contextlib import redirect_stdout
+  import hashlib
   import io
   import os
   import secrets
@@ -59,6 +60,23 @@ def build(target, names, source, plan):
       raise ValueError("file changed during read")
     return os.fdopen(fd, "rb")
 
+  parent, _, leaf = target.rpartition("/")
+  recovered = False
+  if root_writes and source == parent and parent and set(root_writes) == set(names):
+    # Only a request for an empty destination can refer to the wrong side
+    # of the transfer. Never mix files from two possible drafts.
+    try:
+      fd = directory(source)
+    except FileNotFoundError:
+      recovered = True
+    else:
+      try:
+        with os.scandir(fd) as entries:
+          recovered = next(entries, None) is None
+      finally:
+        os.close(fd)
+    if recovered:
+      source = "."
   src = directory(source)
   files = {}
   try:
@@ -68,12 +86,13 @@ def build(target, names, source, plan):
         data = f.read(remaining + 1)
         if len(data) > remaining or not data.strip():
           raise ValueError("empty member or package over 32 MiB: " + name)
+        if recovered and hashlib.sha256(data).hexdigest() != root_writes[name]:
+          raise ValueError("project file changed after write, inspect before packing: " + name)
         remaining -= len(data)
         files[name] = data
   finally:
     os.close(src)
 
-  parent, _, leaf = target.rpartition("/")
   dest = directory(parent, create=True)
   tmp = ".pack-" + secrets.token_hex(12) + ".zip"
   try:
@@ -82,6 +101,9 @@ def build(target, names, source, plan):
     except FileNotFoundError:
       old = None
     if old is not None:
+      if recovered:
+        old.close()
+        raise ValueError("destination changed, inspect before packing")
       with old, zipfile.ZipFile(old) as z:
         prior = os.fstat(old.fileno())
         if (len(z.infolist()) != len(names) or set(z.namelist()) != set(names)
@@ -123,16 +145,19 @@ def build(target, names, source, plan):
   finally:
     os.close(dest)
   print("Packed and reopened", len(names), "files at", target)
+  if recovered:
+    print("The destination had no files. Used the complete, byte-verified set written in the project root.")
 
 
-def command(target, names, source, plan=None):
+def command(target, names, source, plan=None, root_writes=None):
   validate(target, names, source)
   plan = plan or {"required": names}
   if plan.get("required") != names:
     raise ValueError("package list differs from the original plan")
   code = (inspect.getsource(parse_table) + "\n"
           + inspect.getsource(inspect_deliverables) + "\n"
-          + inspect.getsource(build) + f"\nbuild({target!r}, {names!r}, {source!r}, {plan!a})\n")
+          + inspect.getsource(build)
+          + f"\nbuild({target!r}, {names!r}, {source!r}, {plan!a}, {root_writes!a})\n")
   if len(code.encode())>90000:
     raise ValueError("check this package manually before replacing it")
   return "python3 -IBS -c " + shlex.quote(code)

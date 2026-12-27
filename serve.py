@@ -336,8 +336,9 @@ PACK_TOOL = tool(
     "pack_delivery",
     "Create the requested ZIP from every listed member in one project directory. "
     "Refresh an existing ZIP with the same names after edits, then inspect it. "
-    "Use only when the checklist is complete. Replaces the member contents.",
-    ["source"], source={"type":"string", "description":"Relative directory, e.g. . or output"},
+    "Use only when the checklist is complete. For files written at the project root, use dot. "
+    "If you specify the empty ZIP destination, only a complete set of verified root writes can be used.",
+    ["source"], source={"type":"string", "description":"Directory containing the member files, e.g. ."},
 )
 ROW_TOOL = tool(
     "write_table",
@@ -948,6 +949,7 @@ class Agent:
     self.failures = workflow.Attempts()
     self.repeat_command = workflow.RepeatCommand()
     self.package = None
+    self.root_writes = {}
     self.row_tables = {}
     self.ifc_reference = ifc_guide.reference(session.instruction)
     self.workdir = session.workdir
@@ -2014,15 +2016,37 @@ class Agent:
     command = record_reader.build_command(self.path(path), query, start, limit)
     return await self.bash(command, timeout_sec=25)
 
+  def remember_member(self, path, text):
+    """Keep only hashes of complete member writes in a single unambiguous directory."""
+    if not self.package or self.root_writes is None:
+      return
+    name = posixpath.basename(path)
+    if name not in self.package[1]:
+      return
+    relative = posixpath.relpath(self.path(path), self.workdir)
+    if relative != name or ".." in path.split("/"):
+      self.root_writes = None
+    elif text is None:
+      self.root_writes.pop(name, None)
+    else:
+      self.root_writes[name] = hashlib.sha256(text.encode()).hexdigest()
+
   async def pack_delivery(self, source: str) -> str:
     """Refresh the declared archive only on an explicit request."""
     if not self.package:
       return "error: no fixed package plan for this project"
     plan = self.plans[posixpath.normpath(self.path(self.paths[0]))]
-    result = await self.bash(packing.command(*self.package, source, plan), timeout_sec=30)
+    command = packing.command(*self.package, source, plan, self.root_writes)
+    result = await self.bash(command, timeout_sec=30)
     if not result.startswith("exit code 0\n"):
+      if "FileNotFoundError" in result:
+        result += ("\nCheck which directory holds all the member files. For files in the "
+                   "project root, use pack_delivery with source='.'. The ZIP path is separate.")
       return result
-    return await self.check_delivery(self.paths)
+    report = await self.check_delivery(self.paths)
+    if "Used the complete, byte-verified set" in result:
+      report += "\nPacked from verified project-root writes. Use source='.' for revisions."
+    return report
 
   async def check_delivery(self, paths: list[str]) -> str:
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 12
@@ -2120,6 +2144,7 @@ class Agent:
     except (ValueError, csv.Error) as exc:
       return f"error: no write. {str(exc)[:550]} Check the inferred fields against the brief."
     size = await self.session.write_file(self.path(path), text)
+    self.remember_member(path, text)
     return (f"{path} now holds {size} bytes, {len(rows)} data rows. Check quantities. "
             f"Use pack_delivery with source={source!r} when all files are ready there.")
 
@@ -2156,6 +2181,7 @@ class Agent:
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
+    self.remember_member(path, None if append else content)
     note = "" if append else self.table_note(path, content)
     return f"{path} now holds {size} bytes" + note
 
@@ -2187,6 +2213,7 @@ class Agent:
       )
     changed = text.replace(old_text, new_text, -1 if replace_all else 1)
     await self.session.write_file(self.path(path), changed)
+    self.remember_member(path, changed)
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}" + self.table_note(path, changed)
 
   def unread(self) -> list[dict[str, Any]]:
