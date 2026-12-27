@@ -11,6 +11,28 @@ def valid_path(value):
               and not part.endswith((" ", ".")) for part in value.split("/")))
 
 
+def shell_issue(command, target, plan):
+  """Recognize two literal uses that cannot produce the requested layout."""
+  if not isinstance(command, str) or len(command) > 2048 or not valid_path(target):
+    return ""
+  text = command.strip(" \t")
+  if re.fullmatch(r"pack_delivery(?:[ \t]+[a-zA-Z0-9_./-]+)?", text):
+    return ("pack_delivery is a tool, not a shell program. Call the tool directly "
+            "and pass the directory containing the completed files as source.")
+  if plan.get("prefixes") or "/" not in target:
+    return ""
+  folder = target.rpartition("/")[0]
+  if not re.fullmatch(r"[A-Za-z0-9_./-]+", target):
+    return ""
+  # Leave scripts, separate output archives, path stripping and incremental options alone.
+  if re.fullmatch(r"zip[ \t]+(?:-[rq0-9]+[ \t]+)?(?:\./)?" + re.escape(target)
+                  + r"[ \t]+(?:\./)?" + re.escape(folder) + r"/\*", text):
+    return (f"This would store a leading {folder}/ directory in the final ZIP. "
+            f"Check the files, then call the pack_delivery tool with source={folder!r} "
+            "to put the listed files at the archive root.")
+  return ""
+
+
 def validate(target, names, source):
   if (not valid_path(target) or not target.lower().endswith(".zip")
       or source != "." and not valid_path(source)):

@@ -212,3 +212,58 @@ def plan(brief):
       result["advisory"].append(note)
   result["required"] = [name for name in result["required"] if name not in uncertain]
   return {key: list(dict.fromkeys(values))[:200] for key, values in result.items()}
+
+
+def flat_options(brief, manifest):
+  """Resolve only a mandatory same-stem report or a bounded, explicit 'for each' list."""
+  notes = manifest.get("advisory", [])
+  required = manifest.get("required", [])
+  if not notes or not required or manifest.get("prefixes"):
+    return manifest
+  lines = list(_lines(brief))
+  if len([t for t in _targets(lines) if t.endswith(".zip")]) != 1:
+    return manifest
+  if len(notes) == 1 and notes[0].startswith("Choose one of "):
+    names = notes[0][len("Choose one of "):].split(", ")
+    stems = {n.rsplit(".", 1)[0] for n in names}
+    if (not 2 <= len(names) <= 3 or len(stems) != 1
+        or len(set(names)) != len(names) or set(required).intersection(names)
+        or not all(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,93}\.(?:md|pdf|docx)", n)
+                   for n in names)):
+      return manifest
+    declared = [s for s in _declarations(lines) if _names(s) == (names, True)]
+    if (len(declared) != 1 or _SOFT.search(declared[0])
+        or not re.match(r"(?i)^[\w -]{0,44}\breport\s+\(`[\w.-]+\.(?:md|pdf|docx)`"
+                        r"(?:,\s*`[\w.-]*\.(?:md|pdf|docx)`)?\s*,?\s+or\s+"
+                        r"`[\w.-]*\.(?:md|pdf|docx)`\)", declared[0])
+        or not any(re.search(r"(?i)\band (?:the |a )?report at (?:the )?(?:zip|archive) root\b", s)
+                   and _CONTENT.search(s) and not _SOFT.search(s) for _, s in lines)):
+      return manifest
+    return {**manifest, "alternatives": names}
+  extra = []
+  for note in notes:
+    match = re.fullmatch(r"Expand ([\w.-]+) for ([A-Za-z]\w{0,15}) in \{([\w ,.-]{1,150})\}", note)
+    if not match:
+      return manifest
+    filename, variable, labels = match.groups()
+    stem, dot, ext = filename.rpartition(".")
+    values = [x.strip() for x in labels.split(",")]
+    parts = stem.split("_")
+    if (not dot or parts.count(variable) != 1 or not 2 <= len(values) <= 12
+        or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,30}", x) for x in values)
+        or len(set(x.casefold() for x in values)) != len(values)):
+      return manifest
+    declarations = [s for s in _declarations(lines) if filename in _names(s)[0]]
+    choices = {v.strip() for _, s in lines for k, v in _VARIABLE.findall(s) if k == variable}
+    if (len(declarations) != 1 or _SOFT.search(declarations[0]) or _names(declarations[0])[1]
+        or choices != {labels}
+        or not any(_CONTENT.search(s) and not _SOFT.search(s)
+                   and re.search(r"\bfor each\b", s, re.I) and (variable, labels) in _VARIABLE.findall(s)
+                   for _, s in lines)):
+      return manifest
+    extra.extend("_".join(value if p == variable else p for p in parts) + "." + ext
+                 for value in values)
+  names = required + extra
+  if len(names) > 32 or len({n.casefold() for n in names}) != len(names):
+    return manifest
+  return {**manifest, "required": names, "advisory": []}

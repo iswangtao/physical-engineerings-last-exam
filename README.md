@@ -39,6 +39,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 19. For fixed archives, after full writes cover half the list, the writer reports which items still lack a write receipt. File names come from the inferred checklist. Check the directory for output from scripts or other tools before writing anything. A receipt says nothing about the current contents or the engineering checks. The same reminder can accompany a failed pack or a request to repair the delivery.
 
+20. For a simple template, an explicit cell object such as `{"formula":"=D2*E2"}` writes a formula. Use local A1 references and the supported arithmetic or functions. The writer checks stored expressions on reopening. Verify values, dependencies and sensitivity to inputs separately. When a ZIP explicitly allows a choice of report formats, pass the selected filename as `report` to `pack_delivery` and keep it for later revisions. Check any expanded list of repeated files against the brief.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

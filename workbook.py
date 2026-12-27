@@ -104,11 +104,88 @@ def process(members, update):
         require(0 < len(x) <= 4096 and x.strip() and not x.lstrip().startswith("=")
                 and not re.search(r"[\x00-\x08\x0b-\x1f]", x)
                 and not re.fullmatch(r"(?i)TBD|TODO|placeholder|<[^<>]+>", x.strip()),
-                "use literal data, null for blanks, no placeholders or formulas")
+                "use literal data, null for blanks or an explicit formula object")
+      elif isinstance(x, dict):
+        require(set(x) == {"formula"} and isinstance(x["formula"], str),
+                "supply a formula object with a single formula string")
       else:
         require(x is None or isinstance(x,(int,float)) and math.isfinite(x)
                 and (not isinstance(x,int) or abs(x) < 10**15), "invalid cell")
     require(any(x is not None for x in row) and tuple(row) != columns, "supply data without headers")
+
+  def formula(text, sheet, row, col):
+    """Check a small arithmetic grammar and local references. Never evaluate a formula."""
+    from openpyxl.utils.cell import column_index_from_string
+    require(2 <= len(text) <= 512 and text[0] == "=" and text.isascii() and text.isprintable(),
+            "expected a short formula starting with =")
+    functions = {"SUM":(1,32), "MIN":(1,32), "MAX":(1,32), "ABS":(1,1), "ROUND":(2,2),
+                 "IF":(2,3), "INDEX":(2,3), "MATCH":(2,3), "VLOOKUP":(3,4),
+                 "SUMIFS":(3,31), "SUMPRODUCT":(1,16)}
+    cell = r"\$?([A-Za-z]{1,2})\$?([1-9][0-9]{0,3})"
+    ref = re.compile(r"(?:(?:'([A-Za-z0-9_ .-]+)'|([A-Za-z_][A-Za-z0-9_.]*))!)?"
+                     + cell + "(?::" + cell + ")?")
+    func = re.compile(r"([A-Za-z]+)\(")
+    number = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+    binary = re.compile(r"<=|>=|<>|[+*/^=<>-]")
+    pos, references, parts = 1, 0, 0
+    def spaces():
+      nonlocal pos
+      while text[pos:pos+1] == " ":
+        pos += 1
+    def accept(token):
+      nonlocal pos
+      spaces()
+      if text.startswith(token, pos):
+        pos += len(token)
+        return True
+      return False
+    def expression(depth):
+      nonlocal pos, references, parts
+      require(depth <= 12, "formula too deeply nested")
+      while True:
+        parts += 1
+        require(parts <= 96, "too many formula terms")
+        if not accept("-"):
+          accept("+")
+        spaces()
+        if accept("("):
+          expression(depth+1)
+          require(accept(")"), "missing closing parenthesis")
+        elif f := func.match(text, pos):
+          name = f[1].upper()
+          require(name in functions, "unsupported formula function")
+          pos = f.end()
+          count = 1
+          expression(depth+1)
+          while accept(","):
+            expression(depth+1)
+            count += 1
+          lo, hi = functions[name]
+          require(accept(")") and lo <= count <= hi and (name != "SUMIFS" or count % 2),
+                  "invalid formula arguments")
+        elif m := ref.match(text, pos):
+          target = m[1] or m[2] or sheet
+          require(target in info["sheets"], "unknown local worksheet")
+          x1, x2 = (column_index_from_string(x.upper()) for x in (m[3], m[5] or m[3]))
+          y1, y2 = int(m[4]), int(m[6] or m[4])
+          require(x1 <= x2 <= len(info["sheets"][target]["columns"]) and y1 <= y2 <= 4001,
+                  "cell reference outside template bounds")
+          require(target != sheet or not (x1 <= col <= x2 and y1 <= row <= y2),
+                  "formula refers to its own cell")
+          references += 1
+          pos = m.end()
+        elif n := number.match(text, pos):
+          pos = n.end()
+        else:
+          raise ValueError("use arithmetic and plain local cell references")
+        spaces()
+        op = binary.match(text, pos)
+        if not op:
+          break
+        pos = op.end()
+    expression(0)
+    require(pos == len(text) and references, "expected arithmetic with at least one cell reference")
+    return text
 
   with ExitStack() as stack:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -151,6 +228,8 @@ def process(members, update):
       ws = wb[title]
       if keys:
         width = len(keys[0])
+        require(all(all(isinstance(v, str) for v in r[:width]) for r in rows),
+                "preserve every template key as text")
         supplied = {tuple(row[:width]):row for row in rows}
         require(len(supplied) == len(rows) == len(keys) and set(supplied) == set(keys),
                 "preserve every template key exactly once in " + title)
@@ -161,16 +240,21 @@ def process(members, update):
       for i,row in enumerate(rows, 2):
         for j,x in enumerate(row, 1):
           cell = ws.cell(i, j)
-          cell.value = x
-          require(cell.data_type not in ("e", "f"), "invalid value or formula")
-      require(values(ws)[1:] == [tuple(row) for row in rows], "cell conversion failed")
+          if isinstance(x, dict):
+            cell.value = formula(x["formula"], title, i, j)
+            require(cell.data_type == "f", "formula conversion failed")
+          else:
+            cell.value = x
+            require(cell.data_type not in ("e", "f"), "invalid cell value")
+      require(values(ws)[1:] == [tuple(x["formula"] if isinstance(x, dict) else x for x in r)
+                                 for r in rows], "cell conversion failed")
     buffer = io.BytesIO()
     wb.save(buffer)
     raw = buffer.getvalue()
     require(len(raw) <= 4 << 20, "use a script for large workbooks")
     saved = load_workbook(io.BytesIO(raw), keep_links=False)
     require(saved.sheetnames == original.sheetnames, "worksheet mismatch")
-    counts, blanks = {}, {}
+    counts, blanks, formulas = {}, {}, {}
     for ws in saved:
       title = ws.title
       actual, wanted, initial = values(ws), values(wb[title]), values(original[title])
@@ -181,6 +265,11 @@ def process(members, update):
                     and math.isclose(x, y, rel_tol=1e-15)) for x,y in zip(a,b)),
                 "saved values changed in " + title)
       counts[title] = len(actual)-1 if actual != initial else 0
+      for a,b in zip(ws.iter_rows(), wb[title].iter_rows()):
+        for x,y in zip(a,b):
+          require((x.data_type == "f") == (y.data_type == "f"), "formula type changed")
+          if x.data_type == "f":
+            formulas[title] = formulas.get(title, 0) + 1
       if counts[title] and any(None in row for row in actual[1:]):
         blanks[title] = sum(row.count(None) for row in actual[1:])
     require(all(counts[t] for t in touched), "no new data")
@@ -201,4 +290,4 @@ def process(members, update):
       except FileNotFoundError:
         pass
     require(read(root, name) == raw, "destination failed readback")
-    return {"sha": digest(raw), "rows": counts, "blank_cells": blanks}
+    return {"sha": digest(raw), "rows": counts, "blank_cells": blanks, "formulas": formulas}

@@ -407,15 +407,26 @@ def inspect_deliverables(paths, originals=None, plans=None):
 
   def inspect_contents(z, names, plan):
     required = plan.get("required", [])
+    options = plan.get("alternatives", [])
     tables = plan.get("tables", {})
     lookup = set(names)
     for prefix in plan.get("prefixes", []):
       if names and all(name.startswith(prefix) for name in names):
         required = [prefix + n for n in required]
+        options = [prefix + n for n in options]
         tables = {prefix + n: spec for n, spec in tables.items()}
         break
     missing = [n for n in required if n not in lookup]
     errors, details, inputs = [], [], []
+    if options:
+      present = [name for name in options if name in lookup]
+      if not present:
+        errors.append("missing report at required path, choose one of " + short(options, 420))
+      elif len(present) > 1:
+        details.append("Multiple report formats found. Check the intended revision.")
+      for name in present:
+        if name.lower().endswith(".md") and not z.read(name)[:65536].strip():
+          errors.append("report has no visible text at the start: " + short(name, 100))
     if missing:
       errors.append("missing or empty at required path: " + short(missing, 520))
       candidates = [n for n in names if any(n.endswith("/" + key) for key in missing)]
