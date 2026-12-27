@@ -83,7 +83,7 @@ def parse_table(raw, ext, contract=None, reviews=None):
         return True
     return False
 
-  positions, choices, violations = [], [], []
+  positions, choices, violations, numeric = [], [], [], []
   key_index, marker_index = None, None
   prices, misplaced, gaps = [], [], {}
   group = (contract or {}).get("grouping") or {}
@@ -101,6 +101,9 @@ def parse_table(raw, ext, contract=None, reviews=None):
         positions.append((headers.index(canonical(field)), field, label, value, other))
       for field, rule in contract.get("choices", {}).items():
         choices.append((headers.index(canonical(field)), field, rule))
+      for field in fields:
+        if field.casefold() in ("quantity", "qty", "count", "unit_price", "extended_price"):
+          numeric.append((headers.index(canonical(field)), field))
       if reviews is not None and len(headers) == len(fields) and len(headers) <= 80:
         if (group.get("marker") and group.get("companion") and len(group.get("keys", [])) == 1
             and group["keys"][0] in fields and group.get("column") in fields):
@@ -112,6 +115,13 @@ def parse_table(raw, ext, contract=None, reviews=None):
       if len(row) != width:
         violations.append(f"line {reader.line_num} has {len(row)} fields for {width} headers")
       else:
+        for pos, field in numeric:
+          cell = " ".join(row[pos].casefold().split())
+          if (len(cell) <= 256 and re.fullmatch(r"\[ ?(?:sum of|insert|enter|compute|calculate|fill in) [^\[\]]+\]", cell)
+              and field not in contract.get("choices", {})):
+            violations.append(f"line {reader.line_num} has an unfilled {field} instruction. "
+                              "Use the records or the brief's explicit missing-value convention.")
+            break
         if key_index is not None and row[marker_index].strip() != group["marker"]:
           prefix, sep, tail = row[key_index].rpartition(",")
           if sep and prefix.strip() and tail.strip() == group["marker"] and len(misplaced) < 6:
@@ -333,6 +343,9 @@ def inspect_deliverables(paths, originals=None, plans=None):
   warnings = []
   row_notes = []
   revisions = []
+  archived = {}
+  compared = set()
+  comparison_budget = 32 << 20
 
   def check_groups(text, kind, rule):
     """Locate repeated keys and missing companion rows without copying cell data into the report."""
@@ -475,6 +488,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
     options = plan.get("alternatives", [])
     tables = plan.get("tables", {})
     recent = plan.get("revisions", {})
+    compare = {n:n for n in plan.get("compare_sources", [])}
+    compared.update(compare)
     lookup = set(names)
     for prefix in plan.get("prefixes", []):
       if names and all(name.startswith(prefix) for name in names):
@@ -482,6 +497,7 @@ def inspect_deliverables(paths, originals=None, plans=None):
         options = [prefix + n for n in options]
         tables = {prefix + n: spec for n, spec in tables.items()}
         recent = {prefix + n: digest for n, digest in recent.items()}
+        compare = {prefix + n: original for n, original in compare.items()}
         break
     missing = [n for n in required if n not in lookup]
     errors, details, inputs = [], [], []
@@ -561,12 +577,11 @@ def inspect_deliverables(paths, originals=None, plans=None):
         break
     if errors:
       raise ValueError(short(" | ".join(errors), 1600))
-    # Compare only known full writes after a successful pack. A shell command
-    # may have changed the source again, so a mismatch calls for review.
-    if recent:
+    # Keep live file comparisons separate from the history of tool writes.
+    if recent or compare:
       remaining = 32 << 20
       for name in required + options:
-        if name not in recent or name not in lookup:
+        if (name not in recent and name not in compare) or name not in lookup:
           continue
         member = z.getinfo(name)
         if member.file_size > remaining:
@@ -577,7 +592,9 @@ def inspect_deliverables(paths, originals=None, plans=None):
         with z.open(member) as stream:
           for chunk in iter(lambda: stream.read(65536), b""):
             digest.update(chunk)
-        if digest.hexdigest() != recent[name]:
+        if name in compare:
+          archived[compare[name]] = digest.hexdigest()
+        if name in recent and digest.hexdigest() != recent[name]:
           revisions.append(f"ZIP member {short(name, 100)!r} differs from the last recorded full write. "
                            "Check the intended revision before repacking.")
     if inputs and len(inputs) == len(tables):
@@ -682,8 +699,12 @@ def inspect_deliverables(paths, originals=None, plans=None):
         fd = child
       word = plan_for(path).get("required_format") == "word"
       if stat.S_ISDIR(os.fstat(fd).st_mode):
+        if plan_for(path).get("source_member"):
+          raise ValueError("expected a source file, found a directory")
         if plan_for(path).get("required_format") == "python":
           raise ValueError("expected a Python file, found a directory")
+        if not word and path.suffix.lower() == ".zip":
+          raise ValueError("expected one ZIP file, found a directory. Keep source files separate.")
         if not word and path.suffix.lower() in (".xlsx", ".xlsm"):
           raise ValueError("expected a workbook file, found a directory. "
                            "Save all sheets together with openpyxl or use write_workbook on a template.")
@@ -696,6 +717,7 @@ def inspect_deliverables(paths, originals=None, plans=None):
       os.close(fd)
 
   def check_file(path, source, budget=None):
+    nonlocal comparison_budget
     info = os.fstat(source.fileno())
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
       raise ValueError("missing or not a regular file")
@@ -715,6 +737,24 @@ def inspect_deliverables(paths, originals=None, plans=None):
         source.seek(0)
     ext = path.suffix.lower()
     prefix = f"{size} bytes, "
+    member = plan_for(path).get("source_member")
+    if member and member in compared and member not in archived:
+      raise ValueError("could not compare this source. Check the archive, selected format and size limits")
+    if member and member in archived:
+      if size > comparison_budget:
+        raise ValueError("source comparison over 32 MiB, check separately")
+      comparison_budget -= size
+      if hashlib.sha256(source.read(size)).hexdigest() != archived[member]:
+        raise ValueError("source differs from the ZIP member. Verify the intended revision before repacking")
+      source.seek(0)
+      prefix += "matches ZIP member, "
+    if ext in (".csv", ".tsv") and (table := plan_for(path).get("source_table")):
+      if size > 12 << 20:
+        raise ValueError("source table over 12 MiB, check separately")
+      reviews = []
+      summary = parse_table(source.read(size), ext, table, reviews)
+      row_notes.extend(f"{short(path.name, 90)!r} {note}" for note in reviews[:2])
+      return prefix + "source table, " + summary
     if ext in office or ext in (".zip", ".ifczip", ".odt", ".ods", ".odp"):
       return prefix + package(source, ext, plan_for(path), budget)
     if ext == ".dxf":

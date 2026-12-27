@@ -248,7 +248,8 @@ TOOLS = [
     tool(
         "check_delivery",
         "Inspect up to 12 finished files without executing them. Check paths, ZIP contents, spreadsheet "
-        "population, file signatures and syntax. Compare the main package with names inferred from the brief.",
+        "population, file signatures and syntax. Checking a listed source file in the project root or "
+        "ZIP destination folder includes the required ZIP and compares the files. This never packs files.",
         ["paths"],
         paths={"type": "array", "items": {"type": "string"}},
     ),
@@ -2427,7 +2428,16 @@ class Agent:
     if self.report_files and not any(n in self.member_writes for n in self.report_files):
       remaining += ("one report (" + " or ".join(self.report_files) + ")",)
     if not remaining:
-      return ""
+      locations = {folder for folder, _ in self.member_writes.values()}
+      if len(locations) != 1 or self.writes_after_pack == set():
+        return ""
+      reports = [n for n in self.report_files if n in self.member_writes]
+      if len(reports) > 1:
+        return "\nChoose the intended report variant before packing."
+      option = f", report={reports[0]!r}" if reports else ""
+      return (f"\nFull writes recorded for the checklist. Verify the sources. "
+              f"To deliver this set call pack_delivery with source={next(iter(locations))!r}{option}. "
+              f"Then check {self.package[0]!r}.")
     if not repair:
       if len(remaining) * 2 > len(members) + bool(self.report_files) or remaining == self.last_checklist_note:
         return ""
@@ -2687,6 +2697,27 @@ class Agent:
         digests = {name: self.member_writes[name][1] for name in sorted(self.writes_after_pack)}
         plans = {**plans, target: {**plans[target], "revisions": digests}}
     resolved = [self.path(p) for p in paths]
+    sources = {}
+    if self.package:
+      target, required = self.package
+      primary = posixpath.normpath(self.path(target))
+      folders = {self.workdir, posixpath.dirname(primary)}
+      for path in resolved:
+        if ".." in path.split("/"):
+          continue
+        key = posixpath.normpath(path)
+        folder, name = posixpath.split(key)
+        if folder in folders and (name in required or name in self.report_files) and key != primary:
+          sources[key] = name
+      if sources and primary in plans:
+        plan = plans[primary]
+        plans = {**plans, primary: {**plan, "compare_sources": sorted(set(sources.values()))}}
+        for key, name in sources.items():
+          plans[key] = {"source_member": name, "source_table": plan.get("tables", {}).get(name)}
+        resolved = [primary] + [p for p in resolved if ".." in p.split("/")
+                                or posixpath.normpath(p) != primary]
+      else:
+        sources = {}
     added_script = False
     if self.ifc_target:
       primary = self.path(self.ifc_target)
@@ -2707,8 +2738,11 @@ class Agent:
     if added_script:
       result += ("\nIncluded the required Python script. The model is produced at runtime. "
                  "Check whether other requested files are optional.")
+    if sources:
+      result += ("\nIncluded the required ZIP. Checking source files does not pack them. "
+                 "Compare the intended contents before making changes.")
     if (self.package and result.startswith("exit code 1\nCHECK FAILED\n")
-        and any(posixpath.normpath(self.path(p)) in self.plans for p in paths)):
+        and any(posixpath.normpath(p) in self.plans for p in resolved)):
       result += ("\nAfter fixing the source files use pack_delivery to rebuild and check the ZIP. "
                  "A repeated check reads the old copy until you repack.")
     return result
