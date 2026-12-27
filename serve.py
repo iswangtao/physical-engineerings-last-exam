@@ -45,6 +45,7 @@ import taskbridge
 
 import archive_plan
 import deliverables
+import format_guide
 import geometry
 import handoff
 import ifc_guide
@@ -949,6 +950,8 @@ class Agent:
     self.failures = workflow.Attempts()
     self.repeat_command = workflow.RepeatCommand()
     self.package = None
+    self.format_note = ""
+    self.format_reminder = False
     self.root_writes = {}
     self.row_tables = {}
     self.ifc_reference = ifc_guide.reference(session.instruction)
@@ -1115,6 +1118,14 @@ class Agent:
           "\nUse pack_delivery after writing all checklist files and again after each repair. "
           "Editing a source file leaves the archived copy unchanged. Never redirect text to the ZIP."
       )
+      extensions = format_guide.requested(self.package[1])
+      if extensions and (left is None or left > 120):
+        try:
+          probe = await self.bash(format_guide.command(extensions), timeout_sec=12)
+          self.format_note = format_guide.advice(extensions, probe)
+          self.messages[1]["content"] += self.format_note
+        except (taskbridge.TaskError, ValueError, TimeoutError):
+          pass
     for path, plan in self.plans.items():
       if plan.get("required") or plan.get("advisory"):
         self.messages[1]["content"] += (
@@ -2053,6 +2064,9 @@ class Agent:
     command = packing.command(*self.package, source, plan, self.root_writes)
     result = await self.bash(command, timeout_sec=30)
     if not result.startswith("exit code 0\n"):
+      if self.format_note and not self.format_reminder and ("Missing" in result or "Blank" in result):
+        self.format_reminder = True
+        result += self.format_note
       if "FileNotFoundError" in result:
         result += ("\nCheck which directory holds all the member files. For files in the "
                    "project root, use pack_delivery with source='.'. The ZIP path is separate.")

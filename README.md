@@ -33,6 +33,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 16. When the brief specifies one row per key, the checker can flag repeated keys in a packaged table. For a marked class required once per item, it compares the keys on marked rows with those in the other rows. Keys absent from the entire file remain invisible. Review the inferred grouping against the brief and confirm the item list against the source. Row and arithmetic warnings share a single review.
 
+17. For a package with fixed XLSX, DXF or PDF members, the harness tries the corresponding imports inside the task environment. It reports successful imports with brief usage instructions. An import alone cannot establish that a template can be edited or that a deliverable meets the specification. Reopen each file and check it against the source requirements.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.
