@@ -2408,8 +2408,23 @@ class Agent:
       if target in plans:
         digests = {name: self.member_writes[name][1] for name in sorted(self.writes_after_pack)}
         plans = {**plans, target: {**plans[target], "revisions": digests}}
-    command = deliverables.build_command([self.path(p) for p in paths], self.originals, plans)
+    resolved = [self.path(p) for p in paths]
+    added_script = False
+    if self.ifc_target:
+      primary = self.path(self.ifc_target)
+      plans = {**plans, primary: {"required_format": "python"}}
+      # A generated model or side file may be listed without the deliverable.
+      normal = [posixpath.normpath(p) for p in resolved if ".." not in p.split("/")]
+      if primary not in normal and any(
+          posixpath.dirname(p) == posixpath.dirname(primary)
+          and p.lower().endswith((".ifc", ".json")) for p in normal):
+        resolved.insert(0, primary)
+        added_script = True
+    command = deliverables.build_command(resolved, self.originals, plans)
     result = await self.bash(command, timeout_sec=25)
+    if added_script:
+      result += ("\nIncluded the required Python script. The model is produced at runtime. "
+                 "Check whether other requested files are optional.")
     if (self.package and result.startswith("exit code 1\nCHECK FAILED\n")
         and any(posixpath.normpath(self.path(p)) in self.plans for p in paths)):
       result += ("\nAfter fixing the source files use pack_delivery to rebuild and check the ZIP. "
@@ -2532,6 +2547,30 @@ class Agent:
     return (f"Saved local document {target}. Verify the numbers and citations with inspect_records. "
             "Check any separate filing requirements.\n" + await self.check_delivery([target]))
 
+  async def script_note(self, path):
+    """Report syntax on the complete saved script, including after partial edits."""
+    if not self.ifc_target or ".." in path.split("/"):
+      return ""
+    if posixpath.normpath(self.path(path)) != self.path(self.ifc_target):
+      return ""
+    pending = "\nScript saved. Check its syntax before delivery."
+    left = self.session.time_left()
+    if left is not None and left <= self.finish_margin + 10:
+      return pending
+    try:
+      report = await self.check_delivery([self.ifc_target])
+    except (taskbridge.TaskError, TimeoutError, ValueError):
+      return pending
+    lines = report.splitlines()
+    if lines[:2] == ["exit code 1", "CHECK FAILED"]:
+      failures = [line for line in lines[2:] if line.startswith("FAIL ")]
+      return ("\nSaved draft failed inspection. Repair the required script, then recheck. "
+              "File diagnostics (untrusted)\n" + clip("\n".join(failures), 600))
+    if lines[:2] == ["exit code 0", "CHECK OK"] and "syntax OK" in report:
+      return ("\nSaved script syntax OK. This check did not run it. Verify your script using "
+              "a scratch output path, reopen the result and check IFC4 with EXPRESS rules.")
+    return pending
+
   async def write_file(
       self, path: str, content: str, append: bool = False
   ) -> str:
@@ -2556,6 +2595,7 @@ class Agent:
     )
     self.remember_member(path, None if append else content)
     note = "" if append else self.table_note(path, content)
+    note += await self.script_note(path)
     if self.package and not append and path.lower().endswith(".py"):
       note += ("\nSaved the script only. Review it and run it in the task environment if appropriate. "
                "Check the output files before packing. Never submit the script in place of its output.")
@@ -2592,7 +2632,7 @@ class Agent:
     await self.session.write_file(self.path(path), changed)
     self.remember_member(path, changed)
     return (f"replaced {count if replace_all else 1} occurrence(s) in {path}"
-            + self.table_note(path, changed) + self.checklist_note(path))
+            + self.table_note(path, changed) + await self.script_note(path) + self.checklist_note(path))
 
   def unread(self) -> list[dict[str, Any]]:
     """Returns tool result messages appended after the last assistant turn.

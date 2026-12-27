@@ -47,6 +47,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 23. For an IFC4 script, `write_ifc_script` accepts boxes and axial sweeps in millimetres. Set the element class, orientation, property sets and placement from the drawings. Each revision builds a scratch model and checks the unit and element count before saving the script. Set `validate` to true for EXPRESS checks. Review dimensions, clearances and connectivity independently. Use manual edits for other geometry and rerun checks after those edits.
 
+24. After writing or editing the required Python script for an IFC4 model, check the syntax result for the entire saved file. An error leaves the draft in place. Checks on neighbouring IFC and JSON files also include that script. A syntax check cannot establish that the script runs or that the resulting model meets the brief.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

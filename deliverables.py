@@ -639,6 +639,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
         fd = child
       word = plan_for(path).get("required_format") == "word"
       if stat.S_ISDIR(os.fstat(fd).st_mode):
+        if plan_for(path).get("required_format") == "python":
+          raise ValueError("expected a Python file, found a directory")
         return directory(path, fd, word)
       if word:
         raise ValueError("expected an output directory containing a Word document")
@@ -697,7 +699,17 @@ def inspect_deliverables(paths, originals=None, plans=None):
       source.seek(0)
       raw = source.read(size)
       if ext == ".py":
-        compile(raw, str(path), "exec", dont_inherit=True)
+        script = plan_for(path).get("required_format") == "python"
+        try:
+          compile(raw, str(path), "exec", dont_inherit=True)
+        except SyntaxError as exc:
+          if not script:
+            raise
+          raise type(exc)(f"line {exc.lineno}, column {exc.offset}: " + short(exc.msg, 160)) from None
+        if script:
+          if not raw.strip():
+            raise ValueError("empty script")
+          return prefix + "syntax OK. Script not executed by this check."
         prefix += "syntax OK, "
       else:
         data = json.loads(raw)
