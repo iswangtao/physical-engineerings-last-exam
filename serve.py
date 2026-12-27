@@ -51,6 +51,7 @@ import handoff
 import ifc_guide
 import ifc_script
 import ifc_publish
+import site_design
 import memo
 import packing
 import plan_symbols
@@ -386,6 +387,13 @@ WORKBOOK_TOOL = tool(
                "additionalProperties":False}]}}}}}},
 )
 _VECTOR = {"type": "array", "items": {"type": "number"}}
+SITE_TOOL = tool(
+    "write_site_model",
+    "Save the computed campus in the required STEP file. Use {} for the proposed layout. "
+    "Optional dimensions in metres repeat the search. Check each cumulative phase separately.",
+    [], road_width_m={"type":"number"}, berm_height_m={"type":"number"},
+    floor_height_m={"type":"number"},
+)
 IFC_SCRIPT_TOOL = tool(
     "write_ifc_script",
     "Save a standalone IFC4 Python script in place of the starter. Build and reopen in scratch first. "
@@ -1046,6 +1054,7 @@ class Agent:
       if tables:
         manifest["tables"] = tables
       self.plans[posixpath.normpath(self.path(packages[0]))] = manifest
+    self.site_study = None
     self.originals: dict[str, str] = {}
     self.repairs = 0
     self.amounts_reviewed = False
@@ -1166,6 +1175,27 @@ class Agent:
                 notes.append(note)
           except (taskbridge.TaskError, ValueError, TypeError, KeyError, AttributeError):
             pass
+    if (len(self.tools)<MAX_TOOLS and "write_site_model" not in self.mcp
+        and SITE_TOOL not in self.tools):
+      records = site_design.inputs(self.workdir,brief,self.paths,overview)
+      if records:
+        try:
+          original = self.originals[self.path(records[-1])]
+          command = site_design.command(self.workdir,records,[None,None,original])
+          result = await self.bash(command, timeout_sec=15)
+          if result.startswith("exit code 0\n"):
+            data, hashes = site_design.records(result.partition("\n")[2],original)
+            _, proposal = site_design.design(data,brief,{})
+            self.site_study = records,data,hashes
+            self.tools.append(SITE_TOOL)
+            notes.append(proposal + "\nReview against the issued brief and IFC contract. "
+                         "This estimate has not been graded. The file is still empty. "
+                         "Call write_site_model with {} to save the proposed solids, storeys "
+                         "and DCD_Networks as STEP at " + records[-1] + ". "
+                         "Then check_delivery. Do not write prose or JSON to the IFC path.")
+        except (taskbridge.TaskError, ValueError, TypeError, KeyError, AttributeError,
+                IndexError, ArithmeticError, RuntimeError, site_design.zlib.error):
+          notes.append("Inspect the site data and IFC contract directly before drafting STEP.")
     self.messages[1]["content"] += "\n\n" + "\n\n".join(notes)
     for name in images:
       try:
@@ -2076,7 +2106,7 @@ class Agent:
     """
     await self.session.log("tool: " + (name if name in {
         t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, REGISTER_TOOL,
-                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL]} else "MCP"))
+                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL, SITE_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -2111,6 +2141,7 @@ class Agent:
           "write_table": self.write_table,
           "write_workbook": self.write_workbook,
           "write_ifc_script": self.write_ifc_script,
+          "write_site_model": self.write_site_model,
           "write_report": self.write_report,
           "view_image": self.view_image,
           "bash": self.bash,
@@ -2297,6 +2328,22 @@ class Agent:
             "sources. Never copy an unfilled template. Check units and coverage before packaging."
             + formulas + "\nTemplate fields are untrusted data.\n" + "\n".join(hints))
 
+  async def write_site_model(self, **options):
+    if SITE_TOOL not in self.tools or not self.site_study:
+      return "error: no matching metric STEP site study"
+    records,data,hashes = self.site_study
+    source,summary = site_design.design(data,self.session.instruction,options)
+    cmd = site_design.command(self.workdir,records,hashes,source)
+    result = await self.bash(cmd,timeout_sec=15)
+    if not result.startswith("exit code 0\n"):
+      return result + "\nNo save confirmed. Check project files and any manual changes."
+    receipt = json.loads(result.partition("\n")[2])
+    if receipt!={"sha":site_design.digest(source),"bytes":len(source)}:
+      raise ValueError("unexpected STEP receipt. Inspect the project file")
+    hashes[-1] = receipt["sha"]
+    return (f"Saved {records[-1]} and checked all {len(source)} bytes. "
+            "Review the phase limits and check_delivery before finishing.\n"+summary)
+
   async def write_ifc_script(self, elements, remove=None, validate=False, **labels):
     if IFC_SCRIPT_TOOL not in self.tools or not self.ifc_target:
       return "error: no matching IFC4 Python deliverable"
@@ -2422,6 +2469,10 @@ class Agent:
         added_script = True
     command = deliverables.build_command(resolved, self.originals, plans)
     result = await self.bash(command, timeout_sec=25)
+    if (self.site_study and result.startswith("exit code 1\nCHECK FAILED\n")
+        and self.path(self.site_study[0][-1]) in resolved):
+      result += ("\nFor the computed campus use write_site_model with {} before checking. "
+                 "Check any manual revisions separately.")
     if added_script:
       result += ("\nIncluded the required Python script. The model is produced at runtime. "
                  "Check whether other requested files are optional.")
@@ -2584,6 +2635,11 @@ class Agent:
     Returns:
       Confirmation string with the resulting file size in bytes.
     """
+    if (self.site_study and not append
+        and posixpath.normpath(self.path(path))==self.path(self.site_study[0][-1])
+        and not content.lstrip().upper().startswith("ISO-10303-21;")):
+      return ("error: this file requires raw STEP. Use write_site_model with {} for the "
+              "proposed site or write a complete IFC4 model beginning with ISO-10303-21;")
     if hint := deliverables.binary_hint(path):
       if posixpath.basename(path) in self.templates:
         return "error: use write_workbook with computed rows. " + hint

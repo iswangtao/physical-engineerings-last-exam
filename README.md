@@ -49,6 +49,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 24. After writing or editing the required Python script for an IFC4 model, check the syntax result for the entire saved file. An error leaves the draft in place. Checks on neighbouring IFC and JSON files also include that script. A syntax check cannot establish that the script runs or that the resulting model meets the brief.
 
+25. For rectangular two-phase campus briefs with an IFC4 contract and a metric site schedule, review the suggested massing against the issued documents. The search uses a single access spine, exclusion envelopes, an earth berm and a common power bus. It interprets later hall quantities as cumulative and checks access, setbacks, stormwater and acoustics for that layout family. Confirm applicability of each clause and assumptions on routing, screening and sound sources. Use `write_site_model` with no arguments for the proposal or adjust the road width, berm height or floor height in metres. Each call starts with the documented defaults for unspecified dimensions. It replaces the empty starter or its own unchanged revision. Check any manual changes independently.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.
