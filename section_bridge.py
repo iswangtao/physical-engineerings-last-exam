@@ -28,6 +28,20 @@ def select(root,paths,brief):
   return dict(root=root,target=target,source=None,last=None,brief=hashlib.sha256(brief.encode()).hexdigest())
 
 
+def first_issue(brief,project):
+  """Require matching delivery and early revision instructions in the opening."""
+  paragraphs = re.split(r"\n[ \t]*\n",brief.strip(),maxsplit=2)
+  if len(paragraphs)<2:
+    return False
+  absolute = posixpath.join(project["root"],project["target"])
+  if not paragraphs[0].endswith("; write your deliverable to `"+absolute+"`."):
+    return False
+  request = (r"(?i:Write a first complete version of) `"+re.escape(project["target"])+
+             r"` within your first ~?[1-9][0-9]* steps, then iterate on it in place(?=[:.])")
+  return bool(re.match(request,paragraphs[1]) and
+              len(re.findall(r"(?im)^write a first complete version of ",brief))==1)
+
+
 def command(state,edits=None):
   if edits is None:
     edits = []

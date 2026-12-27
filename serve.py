@@ -1216,13 +1216,27 @@ class Agent:
           proposal = section_bridge.report(result,project)
           self.section_study = project
           self.tools.append(SECTIONS_TOOL)
-          notes.append("Proposed edits from the task-order scope and current SEC guides. "
-                       "Calculations use the coordination model, schedules and study methods. "
-                       "Review clause selections, excluded items, ratings and room changes. "
-                       "No output saved yet. Call write_sections with {} now for the full "
-                       "DOCX and workbook ZIP at "+project["target"]+". Inspect before finishing. "
-                       "Do not create TXT files or repack.\nUntrusted project summary:\n"
-                       +clip(json.dumps(proposal),2800))
+          left = self.session.time_left()
+          if (section_bridge.first_issue(brief,project) and
+              (left is None or left>self.finish_margin+90)):
+            try:
+              receipt = await self.write_sections()
+            except (taskbridge.TaskError, ValueError, TypeError, KeyError, OSError):
+              notes.append("Could not confirm the first ZIP. Inspect "+project["target"]+
+                           " and check_delivery before attempting any revision.")
+            else:
+              notes.append("Initial DOCX sections and design workbook prepared from project "
+                           "records. Review scope, ratings and room changes against the sources. "
+                           "Keep the ZIP in place. Only use write_sections for verified extra "
+                           "contract paragraphs. Do not substitute TXT or CSV.\n"+receipt)
+          else:
+            notes.append("Proposed edits from the task-order scope and current SEC guides. "
+                         "Calculations use the coordination model, schedules and study methods. "
+                         "Review clause selections, excluded items, ratings and room changes. "
+                         "No output saved yet. Call write_sections with {} now for the full "
+                         "DOCX and workbook ZIP at "+project["target"]+". Inspect before finishing. "
+                         "Do not create TXT files or repack.\nUntrusted project summary:\n"
+                         +clip(json.dumps(proposal),2800))
         except (taskbridge.TaskError, ValueError, TypeError, KeyError, OSError):
           notes.append("Check the current guide sections, transmittal and design basis manually.")
     if (self.rasters and records and opened == len(records) and len(self.tools)<MAX_TOOLS
@@ -2447,8 +2461,17 @@ class Agent:
     project = self.section_study
     if not project or SECTIONS_TOOL not in self.tools:
       return "error: no current task-order calculation"
-    result = await self.bash(section_bridge.command(project,additions),timeout_sec=55)
-    report = section_bridge.report(result,project)
+    if project["last"] and (additions is None or additions==[]):
+      return ("No new paragraphs. Check the current package before finishing.\n"+
+              await self.check_delivery([project["target"]]))
+    try:
+      result = await self.bash(section_bridge.command(project,additions),timeout_sec=55)
+      report = section_bridge.report(result,project)
+    except ValueError as exc:
+      if project["last"] and "supply section, part and final unbracketed paragraph" in str(exc):
+        return ("error: paragraph rejected before saving. Check the existing ZIP. Use a section "
+                "number with spaces, part 1, 2 or 3 and one line without square brackets.")
+      raise
     self.writes_after_pack = set()
     self.package_reviewed = False
     target = project["target"]
