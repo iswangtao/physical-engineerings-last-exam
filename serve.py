@@ -48,6 +48,7 @@ import deliverables
 import geometry
 import handoff
 import ifc_guide
+import memo
 import packing
 import reconcile
 import record_reader
@@ -311,6 +312,14 @@ TABLE_TOOL = tool(
     'omit values for counts. Use plain decimals in common units. Check formula caches. Default absolute tolerance 0.',
     ["tables"], tables={"type": "array", "items": _TABLE}, tolerance={"type":"number"},
 )
+REPORT_TOOL = tool(
+    "write_report",
+    "Save a new local DOCX at the requested path. Supply the full report each time. One paragraph per "
+    "line, ## for each heading, tabs between 2-6 table cells with a header row. Keep source references "
+    "and units. Does not edit templates, sign or file with a service. Rewrites only its own unchanged draft.",
+    ["path", "title", "body"], path={"type":"string"}, title={"type":"string"}, body={"type":"string"},
+)
+
 PACK_TOOL = tool(
     "pack_delivery",
     "Create the requested ZIP from every listed member in one project directory. "
@@ -932,6 +941,10 @@ class Agent:
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
     self.plans = {}
     self.handoff = handoff.infer(session.instruction)
+    self.new_report = memo.enabled(session.instruction, self.paths, self.handoff)
+    self.drafts = {}
+    if self.new_report:
+      self.tools.append(REPORT_TOOL)
     self.followup = False
     dirs = [p for p in self.paths if p.endswith("/")]
     if len(dirs) == 1 and len(self.paths) == 1 and self.handoff["word"]:
@@ -1068,6 +1081,11 @@ class Agent:
     ]
     if guidance := handoff.advice(self.handoff):
       self.messages[1]["content"] += "\n\n" + guidance
+    if self.new_report:
+      self.messages[1]["content"] += (
+          "\nFor a new Word document use write_report with the evidence, calculations and decision. "
+          "Check the saved text with inspect_records. If a form is required, preserve it using document tools."
+      )
     self.messages[1]["content"] += self.ifc_reference
     if self.workdir != self.session.workdir:
       self.messages[1]["content"] += (
@@ -1870,7 +1888,7 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log("tool: " + (name if name in {
-        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, PACK_TOOL, ROW_TOOL]} else "MCP"))
+        t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, PACK_TOOL, ROW_TOOL, REPORT_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1889,6 +1907,7 @@ class Agent:
           "check_delivery": self.check_delivery,
           "pack_delivery": self.pack_delivery,
           "write_table": self.write_table,
+          "write_report": self.write_report,
           "view_image": self.view_image,
           "bash": self.bash,
           "read_file": self.read_file,
@@ -2071,6 +2090,19 @@ class Agent:
     return (f"{path} now holds {size} bytes, {len(rows)} data rows. Check quantities. "
             f"Use pack_delivery with source={source!r} when all files are ready there.")
 
+  async def write_report(self, path: str, title: str, body: str) -> str:
+    if not self.new_report:
+      return "error: no new standalone Word report detected. Check the brief for a form or template."
+    target = memo.destination(self.path(path), self.workdir, [self.path(p) for p in self.paths],
+                              self.handoff["names"])
+    command, digest = memo.command(target, title, body, self.drafts.get(target))
+    result = await self.bash(command, timeout_sec=30)
+    if result.rstrip() != f"exit code 0\nSaved DOCX {digest}":
+      return result
+    self.drafts[target] = digest
+    return (f"Saved local document {target}. Verify the numbers and citations with inspect_records. "
+            "Check any separate filing requirements.\n" + await self.check_delivery([target]))
+
   async def write_file(
       self, path: str, content: str, append: bool = False
   ) -> str:
@@ -2085,6 +2117,8 @@ class Agent:
       Confirmation string with the resulting file size in bytes.
     """
     if hint := deliverables.binary_hint(path):
+      if self.new_report and path.lower().endswith(".docx"):
+        return "error: use write_report for new Word files. " + hint
       return "error: " + hint
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)

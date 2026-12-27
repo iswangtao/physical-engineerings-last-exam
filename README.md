@@ -23,6 +23,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 11. For millimetre IFC4 briefs specifying IfcOpenShell 0.8.4, the first message includes an API example for project setup, placement in SI units and a check on the reopened file. It leaves the choice of elements, geometry, orientation and identifiers to the solver. Selected Python exceptions prompt a correction in the saved script. A clean schema check leaves coverage, clearances and actual routing to verify.
 
+12. For new standalone Word reports, use `write_report` with a local destination, title and complete body. Each line is a paragraph. Start a heading with `## ` and separate table cells with tabs. A table needs a header and at least one data row. Reopen the document with `inspect_records` and verify the entries against the calculations and cited records. The writer checks the packaged text and only revises its own unchanged drafts. It cannot sign, fill in existing forms or file a document in another system. Use the applicable project tools for those steps.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.
