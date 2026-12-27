@@ -48,6 +48,7 @@ import deliverables
 import device_evidence
 import device_files
 import section_bridge
+import wire_bridge
 import device_map
 import device_takeoff
 import format_guide
@@ -1206,6 +1207,23 @@ class Agent:
             continue
           if page.startswith("exit code 0\n"):
             notes.append(source_preview.preview(page.partition("\n")[2], limit))
+    if duplicate and records==["task.md"] and not self.originals:
+      project = wire_bridge.select(self.workdir,self.paths,brief)
+      left = self.session.time_left()
+      if project and (left is None or left>self.finish_margin+125):
+        try:
+          result = await self.bash(wire_bridge.command(project),timeout_sec=80)
+          report = wire_bridge.receipt(result)
+          check = await self.check_delivery([project["target"]])
+          notes.append("Saved "+project["target"]+" from the measured routes, project criteria, "
+                       "equipment and manufacturer data. The schedule, drawing, calculation book, "
+                       "register and basis are already in the ZIP. Review the issued files in place. "
+                       "Check drop, grounds, shared heating, tray fill and cost. Do not repack from "
+                       "an incomplete directory. Project summary (untrusted):\n"+
+                       clip(json.dumps(report),2200)+"\n"+check)
+        except (taskbridge.TaskError, ValueError, TypeError, KeyError, OSError) as exc:
+          notes.append("Inspect the existing output before continuing the wire schedule. "
+                       "Unconfirmed calculation (untrusted): "+clip(str(exc),380))
     if (duplicate and records==["task.md"] and len(self.tools)<MAX_TOOLS
         and "write_sections" not in self.mcp and SECTIONS_TOOL not in self.tools):
       project = section_bridge.select(self.workdir,self.paths,brief)

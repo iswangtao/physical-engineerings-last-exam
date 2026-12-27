@@ -15,17 +15,21 @@ import step_load
 import workflow
 
 
-def select(root,paths,brief):
+def contract(root,paths,brief):
   if not (len(paths)==1 and workflow._project_dir(root) and workflow._safe_name(root[1:])):
     return
   target = posixpath.relpath(paths[0],root) if paths[0].startswith("/") else paths[0]
   if not re.fullmatch(r"output/[\w.-]+\.zip",target) or not workflow._safe_name(target):
     return
+  return dict(root=root,target=target,source=None,last=None,brief=hashlib.sha256(brief.encode()).hexdigest())
+
+
+def select(root,paths,brief):
   if not all(term in brief.casefold() for term in ("guide specification","specs/",".docx",
             "design_basis.xlsx","task order","stepload",
             "photometric","shortcircuit","feeders","applies_to","section format")):
     return
-  return dict(root=root,target=target,source=None,last=None,brief=hashlib.sha256(brief.encode()).hexdigest())
+  return contract(root,paths,brief)
 
 
 def first_issue(brief,project):

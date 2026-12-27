@@ -388,7 +388,7 @@ def word(lines):
   return data
 
 
-def workbook(sheets):
+def workbook(sheets,columns_by_sheet=HEADERS):
   from openpyxl import Workbook,load_workbook
   from openpyxl.utils import get_column_letter
   from openpyxl.styles import Font,PatternFill,Alignment
@@ -397,15 +397,16 @@ def workbook(sheets):
   book.remove(book.active)
   book.properties.creator = None
   book.properties.created = datetime(2000,1,1)
-  for name,columns in HEADERS.items():
+  for name,columns in columns_by_sheet.items():
     header = columns.split()
     table = book.create_sheet(name)
     rows = sheets[name]
     require(0<len(rows)<=3000,"review "+name)
     seen = set()
     for i,row in enumerate([header]+rows,1):
-      require(len(row)==len(header) and str(row[0]) not in seen,"check columns or duplicate ID on "+name)
-      seen.add(str(row[0]))
+      key = tuple(row[:2]) if header[:3]==["circuit","set","duct"] else str(row[0])
+      require(len(row)==len(header) and key not in seen,"check columns or duplicate ID on "+name)
+      seen.add(key)
       for j,value in enumerate(row,1):
         require((isinstance(value,str) and 0<len(value.strip())<=30000) or
                 (type(value) in (int,float) and math.isfinite(value)),"check value on "+name+" "+str(i))
@@ -432,7 +433,7 @@ def workbook(sheets):
   check = load_workbook(io.BytesIO(data),read_only=True,data_only=True)
   for page in check:
     require(page.max_row==len(sheets[page.title])+1 and
-            list(next(page.values))==HEADERS[page.title].split(),"reopen "+page.title)
+            list(next(page.values))==columns_by_sheet[page.title].split(),"reopen "+page.title)
   check.close()
   return data
 
