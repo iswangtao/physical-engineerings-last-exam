@@ -50,6 +50,7 @@ import device_files
 import device_first
 import section_bridge
 import wire_bridge
+import wind_bridge
 import device_map
 import device_revision
 import device_takeoff
@@ -1213,6 +1214,23 @@ class Agent:
             continue
           if page.startswith("exit code 0\n"):
             notes.append(source_preview.preview(page.partition("\n")[2], limit))
+    if opened==1 and records==["task.md"] and not self.originals:
+      project = wind_bridge.select(self.workdir,self.paths,brief)
+      left = self.session.time_left()
+      if project and (left is None or left>self.finish_margin+165):
+        try:
+          result = await self.bash(wind_bridge.command(project),timeout_sec=125)
+          report = wind_bridge.receipt(result)
+          self.writes_after_pack = set()
+          check = await self.check_delivery([project["target"]])
+          notes.append("Saved "+project["target"]+" from the issued drawings, wind coefficients, "
+                       "survey and as-built panels. Review the five files in the ZIP. Verify stations "
+                       "on the return, local joist spacing and drift margin against the criteria. "
+                       "Preserve the archive unless a verified correction is needed. "
+                       "Project summary (untrusted):\n"+clip(json.dumps(report),1750)+"\n"+check)
+        except (taskbridge.TaskError, ValueError, TypeError, KeyError, OSError) as exc:
+          notes.append("Check existing output and the project records before revising the wind package. "
+                       "Unconfirmed calculation (untrusted): "+clip(str(exc),360))
     if duplicate and records==["task.md"] and not self.originals:
       project = wire_bridge.select(self.workdir,self.paths,brief)
       left = self.session.time_left()
