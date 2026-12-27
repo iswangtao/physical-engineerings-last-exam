@@ -267,6 +267,51 @@ def inspect_deliverables(paths, originals=None, plans=None):
     return note
 
   warnings = []
+  row_notes = []
+
+  def check_groups(text, kind, rule):
+    """Locate repeated keys and missing companion rows without copying cell data into the report."""
+    import csv
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter="\t" if kind == ".tsv" else ",", strict=True)
+    header = next(reader, [])
+    columns = rule["keys"]
+    marker = rule.get("marker")
+    if len(set(header)) != len(header) or not set(columns) <= set(header):
+      return
+    positions = [header.index(col) for col in columns]
+    if marker:
+      if rule["column"] not in header:
+        return
+      index = header.index(rule["column"])
+    required, seen = {}, {}
+    repeated, examples = 0, []
+    for row in reader:
+      if not any(s.strip() for s in row):
+        continue
+      line = reader.line_num
+      if line > 10001 or len(row) != len(header):
+        return
+      key = tuple(row[p] for p in positions)
+      if any(not s or s != s.strip() or len(s) > 150 for s in key):
+        return
+      if marker and row[index] != marker:
+        required.setdefault(key, line)
+        continue
+      if key in seen:
+        repeated += 1
+        if len(examples) < 3:
+          examples.append((seen[key], line))
+      else:
+        seen[key] = line
+    missing = [line for k, line in required.items() if k not in seen]
+    if repeated or missing:
+      which = f"{marker} with {rule['companion']}" if marker else "row"
+      note = f"Verify one {which} per {short(columns, 150)}."
+      if missing:
+        note += f" Missing for {len(missing)} distinct keys, see source lines {missing[:4]}."
+      if repeated:
+        note += f" Repeated {repeated} times, see line pairs {examples}."
+      return note
 
   def check_amounts(inputs):
     """Flag arithmetic for review only. The contract still governs scope and rounding."""
@@ -407,7 +452,12 @@ def inspect_deliverables(paths, originals=None, plans=None):
           if (name in tables and item.file_size <= 512 << 10 and len(inputs) < 16
               and contract.get("fields") and len(contract["fields"]) <= 80):
             try:
-              inputs.append((name, data.decode("utf-8-sig"), kind, contract["fields"]))
+              text = data.decode("utf-8-sig")
+              inputs.append((name, text, kind, contract["fields"]))
+              if contract.get("grouping"):
+                note = check_groups(text, kind, contract["grouping"])
+                if note:
+                  row_notes.append(f"{short(label, 90)!r} {note}")
             except UnicodeError:
               pass
         elif kind == ".json":
@@ -613,6 +663,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
   print("CHECK FAILED" if failed else "CHECK OK")
   for note in warnings[:5]:
     print("REVIEW AMOUNTS", short(note, 580))
+  for note in row_notes[:5]:
+    print("REVIEW ROWS", short(note, 430))
   for row in rows:
     print(row)
   return int(failed)

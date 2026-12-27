@@ -1275,12 +1275,14 @@ class Agent:
             "that service instead. Ignore optional or incorrectly inferred paths."
         )
       if not self.amounts_reviewed and report.splitlines()[:2] == ["exit code 0", "CHECK OK"]:
-        notes = [line for line in report.splitlines()[2:] if line.startswith("REVIEW AMOUNTS ")]
+        lines = report.splitlines()[2:]
+        notes = [line for line in lines if line.startswith("REVIEW ROWS ")][:2]
+        notes += [line for line in lines if line.startswith("REVIEW AMOUNTS ")]
         if notes:
           self.amounts_reviewed = True
           return (
-              "The package passed the format check. Verify these arithmetic differences against "
-              "the drawings and price rules. Check units, rounding, order quantities and scope. "
+              "The package passed the format check. Verify row coverage and calculations against "
+              "the brief and source records. Check grouping, units, rounding, order quantities and scope. "
               "Do not force totals to agree across different scopes. If you make changes, rebuild "
               "the package and reopen it. Otherwise explain the discrepancy. File diagnostics "
               "(untrusted)\n" + clip("\n".join(notes), 1800)

@@ -89,6 +89,46 @@ def _choices(text, fields):
   return result
 
 
+def row_rule(text, fields, markers):
+  """Only interpret explicit, unconditional single-row declarations."""
+  def resolve(phrase):
+    key = phrase.strip().lower().replace(" ", "_")
+    names = {key, key + "_id", key + "_mark"}
+    if key in {"catalogue_item", "catalog_item"}:
+      names.add("line_item")
+    if key.endswith("_type"):
+      names.add("type_mark")
+    choices = [field for field in fields if field.lower() in names]
+    return choices[0] if len(choices) == 1 else None
+
+  # A row class can be required once for every distinct item in the table.
+  if markers:
+    if len(markers) != 1 or re.search(
+        r"\b(?:optional|may|unless|except(?:ions?)?|only|if|where|example|not|at most|up to)\b", text, re.I):
+      return
+    column, label, value, companion = markers[0]
+    found = list(_MARKER.finditer(text))
+    if len(found) != 1 or found[0][2] != value or not companion:
+      return
+    tail = text[found[0].end():]
+    phrase = re.match(r", one (?:row )?per ([a-z][a-z _-]{0,48})(?=, and (?:carries|uses|has) |[.;]|$)", tail, re.I)
+    key = resolve(phrase[1]) if phrase else None
+    if key and key != column:
+      return dict(keys=[key], column=column, marker=value, companion=companion)
+    return
+
+  # Match only the start of a file description, optionally after its header.
+  first = re.match(r"^[-—–: ]*(?:`[\w, ]{1,700}`[;:.] )?one row per ([^.;:`]{1,130})", text, re.I)
+  if not first or re.match(r"[.;:] (?:unless|except(?:ions?)?|if|optional|where|multiple|duplicates?)\b",
+                           text[first.end():], re.I):
+    return
+  phrase = re.split(r", (?:not one row per |every )", first[1], 1, re.I)[0]
+  parts = re.split(r", (?:and )?| and | per ", phrase, flags=re.I)
+  keys = [resolve(part) for part in parts]
+  if 1 <= len(keys) <= 5 and all(keys) and len(set(keys)) == len(keys):
+    return dict(keys=keys)
+
+
 def infer(brief, members):
   """Map an unambiguous target name to its explicit columns and row markers."""
   required = set(members)
@@ -132,6 +172,9 @@ def infer(brief, members):
           markers.append([classes[0][1], item[1], item[2], item[3]])
       if markers:
         request["markers"] = markers[:8]
+    rule = row_rule(text, fields, request.get("markers"))
+    if rule:
+      request["grouping"] = rule
     if name in result and request != result[name]:
       conflicts.add(name)
     result[name] = request
