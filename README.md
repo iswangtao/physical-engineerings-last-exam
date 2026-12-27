@@ -41,6 +41,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 20. For a simple template, an explicit cell object such as `{"formula":"=D2*E2"}` writes a formula. Use local A1 references and the supported arithmetic or functions. The writer checks stored expressions on reopening. Verify values, dependencies and sensitivity to inputs separately. When a ZIP explicitly allows a choice of report formats, pass the selected filename as `report` to `pack_delivery` and keep it for later revisions. Check any expanded list of repeated files against the brief.
 
+21. On tables with explicit column rules, review any row marker appended to an item identifier and missing values in quantity, unit price or extended price columns. The writer and package checker list example line numbers. Check the required fields and whether a price applies before changing a row. A warning leaves the supplied values intact.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

@@ -2384,11 +2384,14 @@ class Agent:
     schema, suffix, source = target
     if len(text) > 2 << 20 or len(text.encode()) > 2 << 20:
       return "\nLarge table. Check the complete file with Python before packing."
+    reviews = []
     try:
-      info = deliverables.parse_table(text.encode(), suffix, schema)
+      info = deliverables.parse_table(text.encode(), suffix, schema, reviews)
     except (ValueError, csv.Error) as exc:
       return (f"\nREVIEW TABLE before packing. {str(exc)[:520]} "
               "Use write_table for quoted cells. Verify against the brief.")
+    if reviews:
+      return "\nREVIEW TABLE before packing. " + " ".join(reviews)[:520]
     return (f"\nSource only. {info}. Verify quantities, then use pack_delivery "
             f"with source={source!r} once all files are ready there.")
 
@@ -2397,15 +2400,17 @@ class Agent:
     if not target:
       return "error: use the declared CSV or TSV name inside the project"
     schema, suffix, source = target
+    reviews = []
     try:
       text = table_contract.serialize(rows, schema["fields"], suffix)
-      deliverables.parse_table(text.encode(), suffix, schema)
+      deliverables.parse_table(text.encode(), suffix, schema, reviews)
     except (ValueError, csv.Error) as exc:
       return f"error: no write. {str(exc)[:550]} Check the inferred fields against the brief."
     size = await self.session.write_file(self.path(path), text)
     self.remember_member(path, text)
     return (f"{path} now holds {size} bytes, {len(rows)} data rows. Check quantities. "
             f"Use pack_delivery with source={source!r} when all files are ready there."
+            + ("\nREVIEW TABLE before packing. " + " ".join(reviews)[:520] if reviews else "")
             + self.checklist_note(path))
 
   async def write_report(self, path: str, title: str, body: str) -> str:

@@ -26,7 +26,7 @@ def binary_hint(path: str) -> str:
   return ""
 
 
-def parse_table(raw, ext, contract=None):
+def parse_table(raw, ext, contract=None, reviews=None):
   """Apply the same brief to an in-memory draft or a reopened archive member."""
   import csv
   import io
@@ -74,6 +74,9 @@ def parse_table(raw, ext, contract=None):
     return False
 
   positions, choices, violations = [], [], []
+  key_index, marker_index = None, None
+  prices, misplaced, gaps = [], [], {}
+  group = (contract or {}).get("grouping") or {}
   reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
   for row in reader:
     if not any(cell.strip() for cell in row):
@@ -88,10 +91,26 @@ def parse_table(raw, ext, contract=None):
         positions.append((headers.index(canonical(field)), field, label, value, other))
       for field, rule in contract.get("choices", {}).items():
         choices.append((headers.index(canonical(field)), field, rule))
+      if reviews is not None and len(headers) == len(fields) and len(headers) <= 80:
+        if (group.get("marker") and group.get("companion") and len(group.get("keys", [])) == 1
+            and group["keys"][0] in fields and group.get("column") in fields):
+          key_index = headers.index(canonical(group["keys"][0]))
+          marker_index = headers.index(canonical(group["column"]))
+        if {"quantity", "unit_price", "extended_price"}.issubset(fields):
+          prices = [(headers.index(canonical(f)), f) for f in ("quantity", "unit_price", "extended_price")]
     elif fields and len(violations) < 5:
       if len(row) != width:
         violations.append(f"line {reader.line_num} has {len(row)} fields for {width} headers")
       else:
+        if key_index is not None and row[marker_index].strip() != group["marker"]:
+          prefix, sep, tail = row[key_index].rpartition(",")
+          if sep and prefix.strip() and tail.strip() == group["marker"] and len(misplaced) < 6:
+            misplaced.append(reader.line_num)
+        for position, field in prices:
+          if row[position].strip().casefold() in ("", "n/a", "na", "tbd", "null", "?"):
+            lines = gaps.setdefault(field, [])
+            if len(lines) < 6:
+              lines.append(reader.line_num)
         for pos, field, label, value, other in positions:
           # A row explicitly labelled as the named type needs its discriminator.
           marked = row[pos] == value
@@ -117,6 +136,12 @@ def parse_table(raw, ext, contract=None):
                       "Quote cells containing delimiters or use csv.writer.")
   if violations:
     raise ValueError(short(" | ".join(violations), 610))
+  if misplaced:
+    reviews.append(f"Check lines {misplaced}. {group['marker']!r} is inside {group['keys'][0]}. "
+                   f"Verify {group['column']} and companion {group['companion']!r} against the brief.")
+  if gaps:
+    details = ", ".join(f"{k} lines {v}" for k,v in gaps.items())
+    reviews.append("Cannot verify price extensions. Check applicability and column alignment for " + details + ".")
   summary = f"{rows} rows, {width} initial columns"
   if rows == 1:
     summary += ", verify this is not just a header"
@@ -459,7 +484,10 @@ def inspect_deliverables(paths, originals=None, plans=None):
             matches = [tables[n] for n in missing if n in tables and name.endswith("/" + n)]
             if len(matches) == 1:
               contract = matches[0]
-          details.append(f"{label}: {parse_table(data, kind, contract)}")
+          issues = []
+          details.append(f"{label}: {parse_table(data, kind, contract, issues)}")
+          if issues:
+            row_notes.append(f"{short(label, 90)!r} " + " ".join(issues))
           if (name in tables and item.file_size <= 512 << 10 and len(inputs) < 16
               and contract.get("fields") and len(contract["fields"]) <= 80):
             try:
