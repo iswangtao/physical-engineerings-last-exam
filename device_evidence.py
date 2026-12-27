@@ -7,7 +7,9 @@ import re
 import shlex
 import zlib
 
+import device_hatches
 import device_labels
+import device_notes
 import device_survey
 import workflow
 
@@ -28,6 +30,21 @@ def survey(legend,plans,marks,partition):
   if partition:
     try:
       layout=locate(partition,plans,pages)
+      if layout:
+        try:
+          key=classify(partition)
+          if key:
+            layout["legend"] = key
+            notes = {}
+            for sheet,path in plans.items():
+              result = read_notes(path)
+              if result:
+                notes[sheet] = result
+            if sum(len(str(v)) for v in notes.values())<=12000:
+              layout["notes"] = notes
+        except (ImportError,AttributeError,ValueError,TypeError,ArithmeticError,KeyError,
+                IndexError,RuntimeError,OSError):
+          pass
     except (ImportError,AttributeError,ValueError,TypeError,ArithmeticError,KeyError,
             IndexError,RuntimeError,OSError):
       layout={}
@@ -49,7 +66,7 @@ def command(project, locator=None):
   partition=None
   if locator and len(partitions)==1:
     partition=partitions[0]
-    functions.append(locator)
+    functions.extend([locator,device_hatches.classify,device_notes.read_notes])
   args=legends[0],plans,sorted(project["schedule"]),partition
   code=("\n".join(map(inspect.getsource,functions))+"\ntry:\n  survey"+repr(args)
         +"\nexcept Exception as e:\n  raise SystemExit(str(e)[:200])")
@@ -163,7 +180,7 @@ def guide(data,project):
           "only. Without hatches, enter the whole census. See inspect_takeoff for IDs."+summary)
 
 
-def reviewed(project,hatches,omit,fragments,single):
+def reviewed(project,hatches,omit,fragments,single,points=None):
   data=project.get("survey")
   if not data or not data.get("mapped") or not data["layout"].get("walls"):
     raise ValueError("inspect the drawings and enter the full count without hatches")
@@ -213,6 +230,8 @@ def reviewed(project,hatches,omit,fragments,single):
     if flag or r["quality"]=="single" or r["broken"]:
       uncertain.append(locator)
     measured[r["sheet"],mark,r["bay"],code]+=1
+    if points is not None:
+      points[r["id"]] = (r["sheet"],r["view"],mark)
   if not measured:
     raise ValueError("no eligible observations in that survey")
   text=["", "### Drawing measurements", "",

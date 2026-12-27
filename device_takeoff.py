@@ -82,7 +82,7 @@ def describe(project):
           + ". Automatic overrides " + ", ".join(k+" "+v for k,v in project["enforced"].items())
           + ". Other conditions " + ", ".join(project["walls"]) + ". Plans "
           + ", ".join(project["plans"]) + ". Verify the legend, omissions, match lines and "
-          "undrawn notes before relying on the estimate. Revisions require the full census.")
+          "undrawn notes before relying on the estimate. Omitted fields retain their last saved values.")
 
 
 def text(value, limit):
@@ -185,18 +185,20 @@ def tables(project, locations, bill, evidence, unresolved):
   if zero:
     caveats.append("Check for missed symbols before releasing marks with no observations.")
   if missing:
-    caveats.append("No attribution possible for "+", ".join(" / ".join(p) for p in missing)+".")
+    caveats.insert(0,"Excluded from price pending listed assemblies — "+", ".join(
+        f"{m} {c} ({by_pair[m,c]})" for m,c in missing)+".")
   split = lambda table,mark: ", ".join(f"{s} ({n})" for (m,s),n in sorted(table.items()) if mark==m) or "—"
   total = bill["total"]
+  coverage = "Partial basket" if missing else "Basket"
   review = "Review outstanding items before procurement." if caveats else "Verify against the issued drawings."
   basis = ["# Electrical device estimate","",
-           f"Basket total **${total}** for the attributed work. {review}",
+           f"{coverage} total **${total}** for the attributed work. {review}",
            "", "## Drawing census and governing issue", "", evidence,
            "", "## Unresolved symbols and locations", "", unresolved,
            "", "## Counting method", "", "Source — "+project["manual"]+" §1.", ""]
   basis += ["- "+key+" — "+rule for key,(rule,ref) in project["rules"].items()]
   basis += ["", "## Device quantities and mounting", "",
-            "Sheet quantities include keyed allowances in the entered bays. "
+            "Sheet quantities include any keyed allowances entered by bay. "
             "An unobserved mark carries zero pending coverage review. Heights are to centre as scheduled in "
             +project["source"]+".", "",
             "| Mark | Quantity | Sheet counts | Condition split | Mounting | Height |",
@@ -231,7 +233,7 @@ def tables(project, locations, bill, evidence, unresolved):
       "register.csv":csv_bytes("family document clause value how_satisfied",register),
       "basis.md":("\n".join(basis)+"\n").encode()}
   brief = (f"{sum(totals.values())} devices in {len(locations)} location rows. "
-           f"{len(bill['items'])} purchasing lines. Basket ${total}. "
+           f"{len(bill['items'])} purchasing lines. {coverage} ${total}. "
            f"{len(register)} criteria. {review}\n"
            + ", ".join(f"{m} {totals[m]}" for m in marks)
            + "\n" + "\n".join(caveats)[:1600])
@@ -290,7 +292,7 @@ def compile_estimate(project,counts,evidence,unresolved,hatches=None,omit=None,f
     raise ValueError("survey options require confirmed hatch assignments")
   if not locations or counts!="":
     locations.update(parse(project,counts))
-  evidence = text(evidence,9000)+details
+  evidence = text(evidence,90000)+details
   unresolved = text(unresolved,6000)
   quantities = Counter()
   for (sheet,mark,bay,condition),qty in locations.items():

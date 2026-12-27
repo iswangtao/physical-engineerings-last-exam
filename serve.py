@@ -47,9 +47,11 @@ import archive_plan
 import deliverables
 import device_evidence
 import device_files
+import device_first
 import section_bridge
 import wire_bridge
 import device_map
+import device_revision
 import device_takeoff
 import format_guide
 import geometry
@@ -370,10 +372,12 @@ SURVEY_TOOL = tool(
 TAKEOFF_TOOL = tool(
     "write_takeoff",
     "Write the required ZIP directly from reviewed device counts. Include keyed notes and revisions. "
-    "Repeat all inputs on revision. Repricing, stock, schedule and register are automatic. "
-    "By default enter the whole census. With hatches, use measured positions and add ONLY extras in counts. "
+    "Omitted fields keep their last saved values. Enter complete replacements for each changed field. "
+    "Initial estimate needs counts, evidence and unresolved. Repricing, stock and register are automatic. "
+    "With a saved survey, counts replaces ALL manual extras. To start over, set hatches to an empty "
+    "string, supply the whole manual census and state reason. "
     "Revisions replace only this tool's unchanged ZIP. Do not run pack_delivery afterwards.",
-    ["counts","evidence","unresolved"],
+    [],
     counts={"type":"string","description":"One line per group: SHEET BAY CONDITION MARK=QTY MARK=QTY. "
             "Use single spaces, newline between groups, positive integers, schedule overrides automatic. "
             "Can be empty with a reviewed survey. "
@@ -383,7 +387,8 @@ TAKEOFF_TOOL = tool(
     unresolved={"type":"string","description":"Unidentified symbols by sheet and grid bay, exclusions or limits of review."},
     hatches={"type":"string","description":"Optional survey mode. Enter all checked PATTERN=CONDITION "
              "pairs separated by spaces, including dots=DAMP. Apply only after reviewing sheet notes."},
-    omit={"type":"array","items":{"type":"integer"},"description":"Omit these surveyed IDs before adding counts."},
+    reason={"type":"string","description":"Justify removing a view, manual units or survey coverage."},
+    omit={"type":"array","items":{"type":"integer"},"description":"Replace the list of all surveyed IDs to omit."},
     fragments={"type":"boolean","description":"Accept the reviewed broken outlines in survey mode."},
     single={"type":"boolean","description":"Accept reviewed single-anchor mappings in survey mode."},
 )
@@ -1287,10 +1292,19 @@ class Agent:
             result = await self.bash(cmd,timeout_sec=150)
             if result.startswith("exit code 0\n"):
               data = device_evidence.load(self.takeoff,result.partition("\n")[2])
-              survey_note = device_evidence.preview(data)+device_evidence.guide(data,self.takeoff)
               self.takeoff["survey"] = data
               self.tools.append(SURVEY_TOOL)
-              notes.append(survey_note)
+              notes.append(device_evidence.preview(data))
+              proposal = device_first.opening(self.takeoff)
+              left = self.session.time_left()
+              if proposal and (left is None or left>self.finish_margin+65):
+                result = await self.write_takeoff(**proposal)
+                if self.takeoff.get("estimate"):
+                  notes.append(device_first.guide(self.takeoff)+"\n"+clip(result,1900))
+                else:
+                  notes.append(clip(result,400))
+              if not self.takeoff.get("estimate"):
+                notes.append(device_evidence.guide(data,self.takeoff))
         except (taskbridge.TaskError,ValueError,KeyError,AttributeError,TypeError,IndexError,RuntimeError):
           notes.append("Inspect the plan views and enter the census manually.")
     if self.rasters and records and opened == len(records) and SURVEY_TOOL not in self.tools:
@@ -2502,23 +2516,24 @@ class Agent:
       return "error: no drawing survey"
     return device_evidence.detail(self.takeoff["survey"],sheet)
 
-  async def write_takeoff(self, counts, evidence, unresolved, **options):
+  async def write_takeoff(self, counts=None, evidence=None, unresolved=None, **options):
     if not self.takeoff or TAKEOFF_TOOL not in self.tools:
       return "error: no matching takeoff schedule and criteria"
     data = self.takeoff
-    archive,notes = device_takeoff.compile_estimate(data,counts,evidence,unresolved,**options)
+    archive,notes,state = device_revision.prepare(data,counts,evidence,unresolved,**options)
     cmd = device_files.command(self.workdir,data,archive)
     result = await self.bash(cmd,timeout_sec=20)
     digest = hashlib.sha256(archive).hexdigest()
     if result.strip()!="exit code 0\n"+digest:
       return "error: save unconfirmed. Check for changed files or an existing ZIP.\n"+result[:500]
     data["last"] = digest
+    data["estimate"] = state
     self.writes_after_pack = set()
     self.package_reviewed = False
     target = data["target"]
     check = await self.check_delivery([target])
     return (f"Saved {target} and verified all five archived files. Do not repack. "
-            "Revise with the full updated census if needed.\n"+notes+"\n"+check)
+            "Pass only changed fields to revise. Replace all extras together.\n"+notes+"\n"+check)
 
   async def write_site_model(self, **options):
     if SITE_TOOL not in self.tools or not self.site_study:
