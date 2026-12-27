@@ -77,19 +77,48 @@ def build(target, names, source, plan, root_writes=None):
         os.close(fd)
     if recovered:
       source = "."
-  src = directory(source)
+  def incomplete(missing, empty):
+    print("ZIP unchanged. Checked", len(names), "required files in", repr(source))
+    if missing:
+      print("Missing", len(missing), repr(missing))
+    if empty:
+      print("Blank", len(empty), repr(empty))
+    if source != "." and root_writes:
+      print("Earlier project-root writes", repr([n for n in names if n in root_writes]))
+    print("Check the source directory. Use source='.' for project-root files.")
+    print("Read the relevant project records and write the outstanding files before retrying. "
+          "For a constraint register, verify the document, clause, value and scope. "
+          "Do not invent data or use placeholders. Verify the ZIP before claiming delivery.")
+    raise SystemExit(1)
+
+  try:
+    src = directory(source)
+  except FileNotFoundError:
+    print("Source directory unavailable.")
+    incomplete(names, [])
   files = {}
   try:
     remaining = limit
+    missing, empty = [], []
     for name in names:
-      with regular(src, name) as f:
+      try:
+        handle = regular(src, name)
+      except FileNotFoundError:
+        missing.append(name)
+        continue
+      with handle as f:
         data = f.read(remaining + 1)
-        if len(data) > remaining or not data.strip():
-          raise ValueError("empty member or package over 32 MiB: " + name)
+        if len(data) > remaining:
+          raise ValueError("package over 32 MiB: " + name)
+        remaining -= len(data)
+        if not data.strip():
+          empty.append(name)
+          continue
         if recovered and hashlib.sha256(data).hexdigest() != root_writes[name]:
           raise ValueError("project file changed after write, inspect before packing: " + name)
-        remaining -= len(data)
         files[name] = data
+    if missing or empty:
+      incomplete(missing, empty)
   finally:
     os.close(src)
 
