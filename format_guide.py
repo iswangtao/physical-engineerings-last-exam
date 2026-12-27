@@ -49,7 +49,8 @@ def command(extensions):
     name, statement, _ = FORMATS[ext]
     code.append("try:\n    with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):"
                 f"\n        {statement}\nexcept Exception:\n    pass\nelse:\n    print({name!r})")
-  return "python3 -IB -c " + shlex.quote("\n".join(code))
+  return ("OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -IB -c "
+          + shlex.quote("\n".join(code)))
 
 
 def advice(extensions, output):

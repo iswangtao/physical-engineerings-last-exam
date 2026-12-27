@@ -1166,15 +1166,22 @@ class Agent:
         and self.paths[0].lower().endswith(".zip")):
       plan = next(iter(self.plans.values()))
       extensions = format_guide.extensions(plan)
+      left = self.session.time_left()
       if extensions and (left is None or left > 120):
         try:
           probe = await self.bash(format_guide.command(extensions), timeout_sec=12)
           self.format_note = format_guide.advice(extensions, probe)
-          if self.format_note and "openpyxl" in probe.splitlines() and len(self.tools) < MAX_TOOLS:
-            self.format_note += await self.prepare_workbooks(plan.get("required", []))
-          self.messages[1]["content"] += self.format_note
         except (taskbridge.TaskError, ValueError, TimeoutError, TypeError, KeyError):
           pass
+        # The template reader imports its own dependencies. A slow drawing library
+        # in the combined check should not hide a usable workbook.
+        left = self.session.time_left()
+        if ".xlsx" in extensions and len(self.tools) < MAX_TOOLS and (left is None or left > 90):
+          try:
+            self.format_note += await self.prepare_workbooks(plan.get("required", []))
+          except (taskbridge.TaskError, ValueError, TimeoutError, TypeError, KeyError):
+            pass
+        self.messages[1]["content"] += self.format_note
     for path, plan in self.plans.items():
       if plan.get("required") or plan.get("advisory"):
         self.messages[1]["content"] += (
@@ -2128,7 +2135,10 @@ class Agent:
     if not result.startswith("exit code 0\n"):
       return ""
     found = json.loads(result.partition("\n")[2])
+    if not isinstance(found, dict):
+      return ""
     hints = []
+    selected = {}
     for name in members:
       if name not in found:
         continue
@@ -2140,9 +2150,10 @@ class Agent:
           detail += " | keep keys " + json.dumps(fields["keys"])
       if len(detail) + sum(map(len,hints)) <= 3800:
         hints.append(detail)
-        self.templates[name] = info
+        selected[name] = info
     if not hints:
       return ""
+    self.templates.update(selected)
     self.tools.append(WORKBOOK_TOOL)
     return ("\nUse write_workbook for these project-root files. Supply calculated rows with "
             "sources. Never copy an unfilled template. Check units and coverage before packaging. "
@@ -2171,6 +2182,23 @@ class Agent:
     empty = [name for name,count in self.workbooks[path]["rows"].items() if not count]
     return ("\nReview template sheets without results in the last draft of " + path + ": "
             + ", ".join(empty)) if empty else ""
+
+  def workbook_reminder(self, path):
+    if not self.package:
+      return ""
+    filename = posixpath.basename(path).casefold()
+    stem, ext = posixpath.splitext(filename)
+    names = self.package[1]
+    if ext not in (".csv", ".tsv") or filename in {n.casefold() for n in names}:
+      return ""
+    matches = [n for n in names if n.casefold() == stem + ".xlsx"]
+    if len(matches) != 1:
+      return ""
+    book = matches[0]
+    action = ("Use write_workbook with calculated rows for its named sheets."
+              if book in self.templates and WORKBOOK_TOOL in self.tools
+              else "Check the template and use a script to write and reopen the workbook.")
+    return f"\nSaved a text table. The checklist requires {book}. {action} Renaming a CSV or TSV will fail."
 
   async def pack_delivery(self, source: str) -> str:
     """Refresh the declared archive only on an explicit request."""
@@ -2343,7 +2371,7 @@ class Agent:
     )
     self.remember_member(path, None if append else content)
     note = "" if append else self.table_note(path, content)
-    return f"{path} now holds {size} bytes" + note
+    return f"{path} now holds {size} bytes" + note + self.workbook_reminder(path)
 
   async def edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool = False

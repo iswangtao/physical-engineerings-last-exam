@@ -17,7 +17,8 @@ except Exception as e:
   sys.exit(1)
 print(json.dumps(result, allow_nan=False))
 """
-  cmd = "python3 -IB -c " + shlex.quote(script) + " " + shlex.quote(payload)
+  cmd = ("OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -IB -c "
+         + shlex.quote(script) + " " + shlex.quote(payload))
   if len(cmd) > 93000:
     raise ValueError("send fewer worksheets per call or use a script for large schedules")
   return cmd
