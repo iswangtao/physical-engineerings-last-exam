@@ -189,7 +189,7 @@ def tables(project, locations, bill, evidence, unresolved):
         f"{m} {c} ({by_pair[m,c]})" for m,c in missing)+".")
   split = lambda table,mark: ", ".join(f"{s} ({n})" for (m,s),n in sorted(table.items()) if mark==m) or "—"
   total = bill["total"]
-  coverage = "Partial basket" if missing else "Basket"
+  coverage = "Partial basket" if missing or not bill["complete"] else "Basket"
   review = "Review outstanding items before procurement." if caveats else "Verify against the issued drawings."
   basis = ["# Electrical device estimate","",
            f"{coverage} total **${total}** for the attributed work. {review}",
@@ -298,7 +298,7 @@ def compile_estimate(project,counts,evidence,unresolved,hatches=None,omit=None,f
   for (sheet,mark,bay,condition),qty in locations.items():
     quantities[mark,condition]+=qty
   docs = {k:v for k,v in project["documents"].items() if k!="README.md"}
-  bill = device_cost.price(docs,project["schedule"],quantities)
+  bill = device_cost.price(docs,project["schedule"],quantities,project.get("guide_rules"))
   if not bill["rows"]:
     raise ValueError("cannot price this count. "+" ".join(bill["issues"])[:900])
   files,brief = tables(project,locations,bill,evidence,unresolved)

@@ -55,6 +55,7 @@ def substitution(project,layout,hatches):
     if abs(edge)<=margin:return
     if edge<0:continue
     if (point["bay"]!=bay or point["broken"] or point["quality"]!="multi" or
+        "damp-label" in point.get("flag","").split(",") or
         point["dots"] not in ("+","-") or point["pattern"] not in hatches):
       return
     eligible.append(point)

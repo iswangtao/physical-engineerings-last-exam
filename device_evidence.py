@@ -14,6 +14,7 @@ import device_doors
 import device_equipment
 import device_labels
 import device_notes
+import device_obscured
 import device_survey
 import workflow
 
@@ -33,10 +34,14 @@ def survey(legend,plans,marks,partition,plant):
   layout = {}
   if partition:
     try:
-      layout=locate(partition,plans,pages)
+      try:
+        key=classify(partition)
+      except (ImportError,AttributeError,ValueError,TypeError,ArithmeticError,KeyError,
+              IndexError,RuntimeError,OSError):
+        key={}
+      layout=locate(partition,plans,pages,text_gaps,(key or {}).get("dots"))
       if layout:
         try:
-          key=classify(partition)
           if key:
             layout["legend"] = key
             notes = {}
@@ -95,7 +100,7 @@ def command(project, locator=None):
   partition=None
   if locator and len(partitions)==1:
     partition=partitions[0]
-    functions.extend([locator,device_hatches.classify,device_notes.read_notes,
+    functions.extend([locator,device_obscured.text_gaps,device_hatches.classify,device_notes.read_notes,
                       device_equipment.equipment,device_doors.doors,device_cloud.cloud,device_dates.revisions])
   plant=[p for p in project["sheets"].values() if re.search("equipment[ _-]+plan",p,re.I)]
   candidate=plant[0] if len(plant)==1 and workflow._safe_name(plant[0]) else None
@@ -238,12 +243,13 @@ def reviewed(project,hatches,omit,fragments,single,points=None):
   skipped=defaultdict(list)
   uncertain=[]
   on_axis=[]
+  behind_label=[]
   for r in data["entries"]:
     flag=r["flag"]
     mark=r["mark"]
     code=project["enforced"].get(mark)
     if not code:
-      if r["dots"]=="+":
+      if r["dots"]=="+" or (r["dots"]=="-" and "damp-label" in flag.split(",")):
         code=chosen["dots"]
       elif r["dots"]=="-":
         code=chosen.get(r["pattern"])
@@ -262,6 +268,8 @@ def reviewed(project,hatches,omit,fragments,single,points=None):
       continue
     if "axis" in flag.split(","):
       on_axis.append(locator)
+    if "damp-label" in flag.split(",") and code==chosen["dots"]:
+      behind_label.append(mark+" "+locator)
     if flag or r["quality"]=="single" or r["broken"]:
       uncertain.append(locator)
     measured[r["sheet"],mark,r["bay"],code]+=1
@@ -279,6 +287,10 @@ def reviewed(project,hatches,omit,fragments,single,points=None):
   if on_axis:
     text.append("Provisional west or south bay for symbols within the registration tolerance of a "
                 "structural axis. Keep one count per symbol. Review "+", ".join(on_axis)+".")
+  if behind_label:
+    text.append("Provisional DAMP behind room labels — "+", ".join(behind_label)+
+                ". Local dots are obscured. The DAMP label lies between aligned staggered dot rows "
+                "inside the same wall faces. Confirm the hatch extent and product listing before order.")
   if uncertain:
     text.append("Check alignment, outlines or boundaries at "+", ".join(uncertain)+".")
   for reason,rows in sorted(skipped.items()):

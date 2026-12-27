@@ -3,6 +3,8 @@ from collections import Counter
 from decimal import Decimal, ROUND_CEILING
 import re
 
+import device_standards
+
 
 def _clean(text):
   return " ".join(text.replace("*", "").replace(chr(96), "").split())
@@ -112,7 +114,7 @@ def _numbers(description, unit):
   return {int(n) for n in re.findall(r"\b(\d+)\s*" + unit + r"\b", description)}
 
 
-def _assembly(record, condition, products, rules, sections, documents):
+def _assembly(record, condition, products, rules, sections, documents, guides=None):
   """Return candidate line items per required component, with multiplicity and source clauses."""
   desc = record["description"].upper()
   mounting = record["mounting"].upper()
@@ -140,6 +142,7 @@ def _assembly(record, condition, products, rules, sections, documents):
   if expected[condition] not in rules[condition]:
     raise ValueError("reconcile changed condition requirements")
   parts, notes, issues, refs = [], [], [], []
+  guides=guides or {}
 
   def clause(section, article, *words):
     text = sections.get(section, "")
@@ -203,6 +206,11 @@ def _assembly(record, condition, products, rules, sections, documents):
     return finish()
   if assigned in ("CEILING", "ACCESS-FLOOR"):
     raise ValueError("inspect mounting against the scheduled device class")
+  if wet and (station or notification):
+    supply=guides.get("supply")
+    check=(". Check the "+supply.replace(" "," V ")+" default in UFGS 28 31 76 §1.6" if supply and notification else "")
+    raise ValueError("Confirm the alarm appliance listing and a suitable mounting box for the location "
+                     "under 28 31 76 and 26 05 33 §2.5"+check)
   if (station or notification) and not wet:
     if station:
       clause(alarms, "2.2", "DOUBLE-ACTION")
@@ -214,9 +222,30 @@ def _assembly(record, condition, products, rules, sections, documents):
       if "VISIBLE" not in desc:
         raise ValueError("confirm notification type")
       voltage = _numbers(desc, "V")
+      explicit=re.findall(r"\b(\d+)\s*V(?:OLTS?)?\s*(AC|DC)\b",desc)
+      if len(explicit)>1:
+        raise ValueError("confirm alarm power source before selecting an appliance")
       choices = options("APPLIANCE", ["FIRE-ALARM", role],
-                        test=lambda p: voltage <= _numbers(p["text"], "V"))
-      include(role, choices)
+                        test=lambda p: voltage <= {int(v) for v in re.findall(r"\b(\d+)\s*V(?:OLTS?)?(?:AC|DC)?\b",p["text"])})
+      supply=" ".join(explicit[0]) if explicit else guides.get("supply")
+      if supply:
+        volts,current=supply.split()
+        if not explicit:
+          refs.append("UFGS 28 31 76 §1.6")
+        rating=volts+" V "+current
+        compatible=tuple(k for k in choices if
+            re.findall(r"\b(\d+)\s*V(?:OLTS?)?\s*(AC|DC)\b",products[k]["text"])==[(volts,current)]
+            and not re.search(r"\b(?:NOT|EXCEPT|EXCLUDING|LESS)\b",products[k]["text"]))
+        if any("bands" in products[k] for k in compatible):
+          include(role, compatible)
+        else:
+          source="The schedule specifies" if explicit else "The guide defaults to"
+          issues.append(f"Unpriced {role} appliance. {source} {rating}. "
+                        "Confirm a project exception or obtain a compatible listing. "
+                        "Mounting components remain in the estimate.")
+          notes.append("Appliance excluded pending supply confirmation.")
+      else:
+        include(role, choices)
       if len({_v for k in choices for _v in _numbers(products[k]["text"], "V")}) > 1:
         issues.append("Notification voltages differ among " + ", ".join(choices)
                       + ". Confirm supply voltage before ordering.")
@@ -233,8 +262,13 @@ def _assembly(record, condition, products, rules, sections, documents):
       m = re.search(r"(\d+) *[X×] *(\d+) *[X×] *(\d+) *(IN|MM)\b", s)
       return tuple(int(x)*(25 if m[4] == "IN" else 1) for x in m.groups()[:3]) if m else ()
     size = dimensions(desc)
+    screw=guides.get("pull")=="screw"
+    if screw:
+      refs.append("UFGS 26 20 00 §3.1.9.2")
+      notes.append("Require documented screw fastening on the pull-box cover.")
     include("pull box with integral cover at scheduled nominal size", options("BOX", ["DRY"],
-            ["PULL", "COVER"], lambda p: size and dimensions(p["text"]) == size))
+            ["PULL", "COVER"], lambda p: size and dimensions(p["text"]) == size
+            and (not screw or device_standards.screw_cover(p["text"]))))
     notes.append("Match the scheduled nominal metric dimensions to the inch trade size. Cover included.")
   elif "RECEPTACLE" in desc and ("DUPLEX" in desc or "QUADRAPLEX" in desc):
     clause(devices, "2.1", "SPECIFICATION-GRADE")
@@ -265,7 +299,13 @@ def _assembly(record, condition, products, rules, sections, documents):
       words.append("SPEC GRADE")
     include("scheduled receptacle", options("DEVICE", tags, words, compatible), count)
     if count > 1:
-      issues.append("Quadraplex priced as two duplex units. Confirm grouping and the mounting detail.")
+      issues.append("Quadraplex priced as two adjacent single-device assemblies. "
+                    "Confirm grouping and the mounting detail before release.")
+    if not wet and "SECTIONAL-TYPE DEVICE PLATES ARE NOT PERMITTED" in sections[devices]:
+      refs.append(devices+" §2.5")
+      if not options("COVER",["DRY"],["DEVICE","PLATE"]):
+        issues.append(f"Allow {count} non-sectional device plate(s) per location. "
+                      "No corresponding catalogue price. Exclude from subtotal.")
     if branch == "EMERGENCY":
       clause(devices, "3.2", "SEPARATE OUTLET BOX")
       notes.append("Dedicated outlet box for this branch. No shared boxes.")
@@ -313,7 +353,7 @@ def _band(product, required):
   raise ValueError("required quantity lies outside the price bands")
 
 
-def price(documents, schedule, counts):
+def price(documents, schedule, counts, guides=None):
   """Price complete mark/condition pairs only. Check issues before relying on the subtotal."""
   rows, notes, issues, ledger = [], [], [], {}
   result = dict(rows=rows, total="", notes=notes, issues=issues, items=ledger, complete=False)
@@ -339,7 +379,7 @@ def price(documents, schedule, counts):
       issues.append(f"{label} absent from the supplied schedule.")
       continue
     try:
-      parts, references, details, review = _assembly(schedule[mark], condition, products, rules, sections, texts)
+      parts, references, details, review = _assembly(schedule[mark], condition, products, rules, sections, texts,guides)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
       issues.append(f"{label} omitted. {exc}. Review schedule and Section 26 05 33 §3.2.")
       continue

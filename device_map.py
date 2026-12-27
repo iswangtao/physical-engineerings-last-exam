@@ -1,4 +1,4 @@
-def locate(partition,plans,survey):
+def locate(partition,plans,survey,find_gaps=None,tags=None):
   """Match upright plan margins to a partition sheet. No semantic wall names are inferred."""
   import io, os, stat
   from collections import Counter
@@ -249,7 +249,11 @@ def locate(partition,plans,survey):
         else:
           a,c,scale,d,e,quality=transform
           i,j=c+(x-a)/scale,e+(y-d)/scale
-          bay,wall,dots=mapped(i,j,5 if quality=='single' else 3,flags)
+          guard=5 if quality=='single' else 3
+          bay,wall,dots=mapped(i,j,guard,flags)
+          if dots=='-' and any(x0+guard<=i-l<x1-guard and y0+guard<=j-t<y1-guard
+                               for x0,y0,x1,y1 in gaps):
+            flags.append('damp-label')
         entries.append([row,x,y,bay,wall,dots,','.join(flags)])
     item=dict(quality=transform[-1] if transform else '?',hits=entries)
     if transform:
@@ -263,6 +267,13 @@ def locate(partition,plans,survey):
   ink,blue=load(partition)
   walls,xv,yv,xx,yy,(l,t,r,b)=reference(ink)
   stip=stipple(ink[t:b,l:r])
+  gaps=[]
+  if stip and find_gaps and tags:
+    try:
+      gaps=find_gaps(ink[t:b,l:r],stip,[v-l for v in xv],[v-t for v in yv],
+                     [(x-l,y-t) for x,y in tags])
+    except (TypeError,ValueError,ArithmeticError,IndexError):
+      gaps=[]
   labels={y:p for y,p in label_set(blue,xv[0],t,b) if t-5<=y<=b+5}
   del ink,blue
   # A registered full view can supply row marks occluded on the partition plan.

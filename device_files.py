@@ -8,6 +8,7 @@ import re
 import shlex
 import zlib
 
+import device_standards
 import workflow
 
 
@@ -45,10 +46,12 @@ def select(root, package, tables, overview, brief):
   if ("task.md" not in sources or not sheets or len(sheets)>32 or len(sources)>40
       or sum(sources.values())>125000 or sum(overview["files"][p] for p in sheets.values())>100<<20):
     return
-  return dict(files=sources, sheets=sheets, target=target, hashes={}, last=None)
+  guides={path:size for path,size in overview["files"].items()
+          if re.fullmatch(r"standards/UFGS (?:26 20 00|28 31 76)\.pdf",path) and 0<size<=2<<20}
+  return dict(files=sources, sheets=sheets, guides=guides, target=target, hashes={}, last=None)
 
 
-def transfer(root, files, drawings, expected, target, previous, payload):
+def transfer(root, files, drawings, expected, target, previous, payload, guides=None):
   import base64
   import hashlib
   import io
@@ -56,6 +59,8 @@ def transfer(root, files, drawings, expected, target, previous, payload):
   import os
   import secrets
   import stat
+  import subprocess
+  import tempfile
   import zipfile
   import zlib
   from contextlib import contextmanager
@@ -85,17 +90,33 @@ def transfer(root, files, drawings, expected, target, previous, payload):
       return data
 
   sha = lambda b: hashlib.sha256(b).hexdigest()
-  records, hashes = {}, {}
-  for path in [*files,*drawings]:
+  guides = guides or {}
+  records, hashes, readings = {}, {}, {}
+  def restrict():
+    import resource
+    for limit,cap in [(resource.RLIMIT_FSIZE,2<<20),(resource.RLIMIT_AS,384<<20),(resource.RLIMIT_CPU,4)]:
+      soft,hard=resource.getrlimit(limit)
+      if soft==resource.RLIM_INFINITY or soft>cap:
+        resource.setrlimit(limit,(cap,hard))
+  for path in [*files,*drawings,*guides]:
     with folder(path) as fd:
-      raw = read(fd,path,files.get(path,12<<20))
+      raw = read(fd,path,files.get(path,guides.get(path,12<<20)))
     hashes[path] = sha(raw)
     if path in files:
       if len(raw)!=files[path]:
         raise ValueError("changed since inventory")
       records[path] = raw.decode("utf-8-sig")
+    elif path in guides and not payload and raw.startswith(b"%PDF-"):
+      try:
+        with tempfile.TemporaryFile() as copy:
+          subprocess.run(["pdftotext","-layout","-enc","UTF-8","-","-"],input=raw,stdout=copy,
+                         preexec_fn=restrict,stderr=subprocess.DEVNULL,timeout=6,check=True)
+          copy.seek(0)
+          readings[path]=guide_rules(copy.read(2<<20).decode("utf-8"))
+      except (OSError,subprocess.SubprocessError,ValueError):
+        readings[path]={}
   if not payload:
-    raw = json.dumps([records,hashes],ensure_ascii=False).encode()
+    raw = json.dumps([records,hashes,readings],ensure_ascii=False).encode()
     print(base64.b64encode(zlib.compress(raw,9)).decode())
     return
   if hashes!=expected:
@@ -134,14 +155,15 @@ def transfer(root, files, drawings, expected, target, previous, payload):
 
 
 def command(root, project, archive=None):
-  names = [*project["files"], *project["sheets"].values(), project["target"]]
+  guides = project.get("guides",{})
+  names = [*project["files"], *project["sheets"].values(), *guides, project["target"]]
   if (not workflow._project_dir(root) or not workflow._safe_name(root[1:])
       or not all(map(workflow._safe_name,names)) or len(set(names))!=len(names)
       or (archive is not None and (not 0 < len(archive)<=80000 or not project["hashes"]))):
     raise ValueError("verify snapshot and archive size")
   args = (root, project["files"], list(project["sheets"].values()), project["hashes"],
-          project["target"], project["last"], base64.b64encode(archive or b"").decode())
-  code = (inspect.getsource(transfer)+"\ntry:\n  transfer"+repr(args)
+          project["target"], project["last"], base64.b64encode(archive or b"").decode(),guides)
+  code = (inspect.getsource(device_standards.guide_rules)+"\n"+inspect.getsource(transfer)+"\ntry:\n  transfer"+repr(args)
           +"\nexcept Exception as e:\n  raise SystemExit(str(e)[:300])")
   cmd = "python3 -IBS -c "+shlex.quote(code)
   if len(cmd.encode())>120000:
@@ -155,14 +177,20 @@ def load(project, encoded):
     raw = dec.decompress(base64.b64decode(encoded.strip(),validate=True),180001)
     if not dec.eof or len(raw)>180000:
       raise ValueError("oversized snapshot")
-    records, hashes = json.loads(raw)
+    records, hashes, readings = json.loads(raw)
   except (zlib.error,ValueError,TypeError) as exc:
     raise ValueError("incomplete project snapshot") from exc
   if (not isinstance(records,dict) or not isinstance(hashes,dict)
       or set(records)!=set(project["files"])
-      or set(hashes)!=set(records)|set(project["sheets"].values())
+      or not isinstance(readings,dict) or not set(readings)<=set(project.get("guides",{}))
+      or any(not isinstance(r,dict) or set(r)-{"pull","supply"} or
+             r.get("pull","screw")!="screw" or not isinstance(r.get("supply",""),str)
+             or ("supply" in r and not re.fullmatch(r"[1-9]\d{0,2} (?:DC|AC)",r["supply"]))
+             for r in readings.values())
+      or set(hashes)!=set(records)|set(project["sheets"].values())|set(project.get("guides",{}))
       or any(not isinstance(h,str) or not re.fullmatch("[0-9a-f]{64}",h) for h in hashes.values())
       or any(not isinstance(s,str) or hashlib.sha256(s.encode()).hexdigest()!=hashes[p]
              for p,s in records.items())):
     raise ValueError("verify project snapshot and UTF-8 encoding")
-  project.update(documents=records, hashes=hashes)
+  project.update(documents=records, hashes=hashes,
+                 guide_rules=device_standards.applicable(records,readings))
