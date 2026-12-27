@@ -230,6 +230,10 @@ def requirements(docs,source,requested,options,clause,pdfs):
       register(source,key,s,list(requested))
 
   owner_text = dict(clauses(owner))
+  standard_text = installation(pdfs[standard])
+  storage = [int(v) for s in standard_text.values() if s.startswith("On-site fuel:")
+             for v in re.findall(r"(\d+) hours at full load minimum",s)]
+  floor = one(storage,"full-load storage minimum") if storage else 0
   for key,s in owner_text.items():
     if s.startswith(("Extended warranties","Training:")):
       line,values = s.split(": ",1)
@@ -243,11 +247,13 @@ def requirements(docs,source,requested,options,clause,pdfs):
         register(owner,key,entry,ids,"3" if line=="Training" else "1")
     elif s.startswith("Standby power:"):
       for term in s.split(": ",1)[1].rstrip(".").split("; "):
-        register(owner,key,"Standby power: "+term+".",sections(term) or sections("generator"),"2")
+        hours = re.search(r"on-site fuel for (\d+) hours at full load",term,re.I)
+        include = "2" if not hours or int(hours[1])>=floor else None
+        register(owner,key,"Standby power: "+term+".",sections(term) or sections("generator"),include)
     else:
       register(owner,key,s,sections(s),"2")
   owner_by_topic = " ".join(owner_text.values())
-  for key,s in installation(pdfs[standard]).items():
+  for key,s in standard_text.items():
     if s.startswith("Exterior lighting"):
       continue
     ids = sections(s.split(". ",1)[0])
@@ -258,24 +264,81 @@ def requirements(docs,source,requested,options,clause,pdfs):
     is_study = s.startswith(("Power system studies","Acceptance testing"))
     value = s
     if s.startswith("On-site fuel:"):
-      duration = re.search(r"on-site fuel for (\d+) hours",owner_by_topic,re.I)
+      durations = set(re.findall(r"on-site fuel for (\d+) hours at full load",owner_by_topic,re.I))
+      duration = one(durations,"owner fuel duration") if durations else None
       base = re.search(r"(\d+) hours",s)
-      if duration and base and int(duration[1])>int(base[1]):
-        value = s.split(";",1)[0].replace(base[0],duration[1]+" hours")+"."
-        findings.append([os.path.basename(standard),key,"Owner requires more fuel storage than installation minimum.",value])
+      basis = os.path.basename(standard)
+      sources = key
+      if duration and floor and base and int(duration)>floor:
+        owner_key = one((k for k,line in owner_text.items() if re.search(
+            r"on-site fuel for "+duration+r" hours at full load",line,re.I)),"owner storage clause")
+        value = s.split(";",1)[0].replace(base[0],duration+" hours").rstrip(".")+"."
+        basis = owner+" / "+basis
+        sources = owner_key+" / "+key
+        findings.append([basis,sources,"Owner requires more fuel storage than installation minimum.",value])
+      register(basis,sources,"Governing storage at full load: "+value.split(": ",1)[-1],ids)
     if s.startswith("Interior light sources:"):
       cct = re.search(r"interior (\d+) K",owner_by_topic,re.I)
       maximum = re.search(r"(\d+) K maximum",s)
       if cct and maximum and int(cct[1])<=int(maximum[1]):
         value = s.replace(maximum[0],cct[1]+" K")
     register(os.path.basename(standard),key,s,ids)
-    if len(value)<=520:
+    if s.startswith("Generator performance class"):
+      header = one(re.findall(r"^Generator performance class:\s*(ISO 8528 class G\d+)\.",s,re.I),
+                   "generator performance class")
+      limits = one(re.findall(r"(On any load step.*?rated frequency\.)",s),"transient limits")
+      verification = one(re.findall(r"(Demonstrate compliance .*?field test\.)",s),"field verification")
+      for n in ids:
+        supplied[n]["2"].append("Generator performance class: "+header+". "+limits)
+        supplied[n]["3"].append(verification)
+    elif len(value)<=520:
       for n in ids:
         supplied[n]["3" if is_study or "test:" in s else "2"].append(value)
-    elif s.startswith("Generator performance class"):
-      for n in ids:
-        supplied[n]["2"].append(s.split(" These limits")[0])
   return supplied,rows,findings
+
+
+def generator_settings(title,parts,options,pdfs):
+  """Separate issued selections from optional SEC language and later edits."""
+  if "ENGINE-GENERATOR SET" not in title:
+    return {}
+  product = "\n".join(parts["2"])
+  rating = one(re.findall(r"^Generator performance class: ISO 8528 class (G\d+)\.",product,re.M|re.I),
+               "issued ISO performance class").upper()
+  sheet = one((" ".join(data.split()) for key,data in pdfs.items()
+               if re.search(r"generator[_ -]data[_ -]sheet",key,re.I)),"active generator data")
+  duty = one(re.findall(r"\bDuty (Standby|Prime)\b",sheet,re.I),"rated duty").lower()
+  require(duty=="standby" and "(STANDBY)" in title,"check equipment duty against scope")
+  hours = one(re.findall(r"^On-site fuel: (\d+) hours at full load minimum",product,re.M),"storage requirement")
+  require(int(hours)>0,"positive fuel duration")
+  nonparallel = any(x.lower()=="paralleling switchgear" for x in options["exclude"])
+  starter = one(re.findall(r"\bStarting (\d+) V DC electric start, two lead-acid batteries with float charger\b",
+                           sheet,re.I),"electric starter configuration")
+  voltage,neutral,phases = one(re.findall(
+      r"Rated voltage / connection (\d+)Y/(\d+) V, (\d+) phase, \d+ wire, wye",sheet,re.I),"connection")
+  frequency = one(re.findall(r"Rated frequency / speed (\d+) Hz",sheet,re.I),"system frequency")
+  factor = one(re.findall(r"Rated power factor ([\d.]+) lagging",sheet,re.I),"power factor")
+  def limit(pattern):
+    return one(re.findall(pattern,product,re.I),"step-load limit")
+  schedule = {
+      "Frequency":frequency+" Hz",
+      "Voltage":voltage+"Y/"+neutral+" V",
+      "Phases":phases+" Phase, Wye",
+      "Power Factor":factor+" lagging",
+      "Transient Recovery Time with Step Load Increase (Voltage)":
+          limit(r"of rated voltage within ([\d.]+) seconds of the step")+" seconds",
+      "Maximum Voltage Deviation with Step Load Increase":
+          limit(r"voltage dip must not exceed ([\d.]+) percent")+" percent of rated voltage",
+      "Maximum Frequency Deviation with Step Load Increase":
+          limit(r"frequency deviation must not exceed ([\d.]+) percent")+" percent of rated frequency",
+      "Time with Step Load Increase (Frequency)":"Report the measured recovery time during the field test."
+  }
+  return dict(rating=rating,duty=duty,hours=hours,nonparallel=nonparallel,
+              starter=starter,schedule=schedule,
+              integral=bool(re.search(r"^On-site fuel: .*double-wall sub-base tank",product,re.M)
+                            and re.search(r"integral sub-base double-wall fuel tank",sheet,re.I)),
+              diesel=bool(re.search(r"^Fuel: ultra-low-sulfur No\. 2 diesel",product,re.M)
+                          and re.search(r"\bdiesel engine-generator set",sheet,re.I)),
+              emergency=bool(re.search(r"\bArticle 700 loads\b",product)))
 
 
 def selections(title,options,criteria):
@@ -303,7 +366,7 @@ def reconcile(paras,criteria):
   experience = field(r"(\d+) years of power system study experience")
   earth = field(r"grounding electrode system resistance: (\d+) ohms")
   warranty = field(r"LED luminaires (\d+) years")
-  duration = field(r"on-site fuel for (\d+) hours")
+  duration = field(r"on-site fuel: (\d+) hours at full load minimum")
   result = []
   for s in paras:
     if experience and re.search("experience with power system studies",s,re.I):
@@ -325,6 +388,22 @@ def compose(files,studies,render,edits):
   pdfs,tables = load(files)
   docs,source,requested,options,clause = scope(files)
   additions,register,findings = requirements(docs,source,requested,options,clause,pdfs)
+  choices = {n:generator_settings(title,additions[n],options,pdfs) for n,title in requested.items()}
+  for n,choice in choices.items():
+    if choice:
+      equipment = one((os.path.basename(k) for k in pdfs if re.search(
+          r"generator[_ -]data[_ -]sheet",k,re.I)),"generator data")
+      register.extend([[equipment,"Duty","Engine-generator rating basis",choice["duty"],n],
+                       [equipment,"Starting","Starting system",choice["starter"]+" V DC electric, "
+                        "two lead-acid batteries with float charger",n],
+                       [equipment,"Rated voltage / connection","Generator output",
+                        choice["schedule"]["Voltage"]+", "+choice["schedule"]["Phases"],n],
+                       [equipment,"Rated frequency / speed","Frequency",choice["schedule"]["Frequency"],n]])
+      if choice["nonparallel"]:
+        table = one((line.split(" — ")[0] for line in docs[source] if line.startswith("Table ")
+                     and "Not in this project:" in line and "paralleling switchgear" in line.lower()),
+                    "exclusions schedule")
+        register.append([source,table,"Excluded equipment","Paralleling switchgear",n])
   sheets = {"Sections":[[k,t,source+" §"+clause+" — required by this task order"] for k,t in requested.items()]}
   for job in studies:
     result = job(files,pdfs,tables)
@@ -349,12 +428,16 @@ def compose(files,studies,render,edits):
     require(n in requested and part in ("1","2","3") and isinstance(line,str) and
             0<len(line.strip())<=900 and not re.search(r"[\[\]\x00-\x1f]",line),
             "supply section, part and final unbracketed paragraph")
+    if choices[n]:
+      picked = choices[n]
+      for pattern,key in ((r"\bclass (G\d+)\b","rating"),(r"(\d+) hours at full load","hours")):
+        require(all(v.upper()==picked[key] for v in re.findall(pattern,line,re.I)),"check issued "+key)
     additions[n][part].append(line.strip())
   criteria = "\n".join(s for parts in additions.values() for part in parts.values() for s in part)
   documents = {}
   for n,title in requested.items():
     settings = selections(title,options,criteria)
-    guide = render(master(files,n),n,title,dict(settings,additions=additions[n]))
+    guide = render(master(files,n),n,title,dict(settings,additions=additions[n],generator=choices[n]))
     documents[n] = reconcile(guide,criteria)
     require(documents[n] and documents[n][-1].strip()=="-- End of Section --","incomplete "+n)
   return sheets,documents
