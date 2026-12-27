@@ -29,6 +29,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 14. For a constraint register, use `check_register` on a CSV, TSV, XLSX or XLSM file. For an archived table supply the ZIP path and `member`. Specify the sheet and header row when needed. The check reports missing fields, repeated entries and different numerical values under the same document, clause, scope, units and context. Optional `references` are document and clause pairs from the calculation or memo. A match only confirms that the pair appears in the register. Verify the original wording, effective revision, unit conversions and scope against the source documents.
 
+15. For a fixed ZIP with declared CSV or TSV columns, the checker compares quantity times unit price with the extended price, allowing half a cent. It also looks for a unique summary and detail pair with one common identifier and whole, nonnegative counts. Arithmetic discrepancies prompt one review within the existing repair budget. Check pricing rules, scope and source drawings before making changes. A structural pass can include a warning. Large tables, nondecimal prices and ambiguous joins can escape these checks.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

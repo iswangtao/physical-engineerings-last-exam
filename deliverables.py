@@ -266,6 +266,100 @@ def inspect_deliverables(paths, originals=None, plans=None):
       note += f", review error cells={errors}, uncached formulas={pending}"
     return note
 
+  warnings = []
+
+  def check_amounts(inputs):
+    """Flag arithmetic for review only. The contract still governs scope and rounding."""
+    import csv
+    from decimal import Decimal, localcontext
+    reports = []
+    groups = {"quantity": [], "count": []}
+
+    def number(value):
+      s = value.strip()
+      if len(s) <= 32 and re.fullmatch(r"-?\$?([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", s):
+        return Decimal(s.replace(",", "").replace("$", ""))
+      return None
+
+    def name(s):
+      return re.sub(r"[ -]+", "_", s.strip().casefold())
+
+    def examine(filename, text, ext, fields):
+      reader = csv.reader(io.StringIO(text, newline=""), delimiter="\t" if ext == ".tsv" else ",", strict=True)
+      header = [name(x) for x in next(reader, [])]
+      if (not header or len(set(header)) != len(header) or len(header) > 80 or
+          set(header) != {name(x) for x in fields}):
+        return
+      columns = set(header)
+      cost = {"unit_price", "extended_price", "quantity"} <= columns
+      measures = columns & {"count", "quantity"}
+      if not cost and (len(measures) != 1 or columns & {"unit_price","unit","units","currency"}):
+        return
+      keys = [k for k in header if re.fullmatch(r"(?:\w+_)?(?:mark|id|tag|code)", k)]
+      if not cost and not keys:
+        return
+      wrong = 0
+      examples, rows = [], []
+      for row in reader:
+        n = reader.line_num
+        if not any(x.strip() for x in row):
+          continue
+        if n > 10001 or len(row) != len(header):
+          return
+        record = dict(zip(header, row))
+        if cost:
+          qty, price, total = (number(record[k]) for k in ("quantity", "unit_price", "extended_price"))
+          if None in (qty, price, total):
+            continue
+          if abs(qty * price - total) > Decimal("0.005"):
+            wrong += 1
+            if len(examples) < 3:
+              examples.append(f"line {n} {qty} x {price} = {qty * price}, reported {total}")
+        else:
+          field = next(iter(measures))
+          value = record[field].strip()
+          if not re.fullmatch("[0-9]{1,15}", value):
+            return
+          rows.append((n, int(value), tuple(record[k] for k in keys)))
+      if wrong:
+        reports.append(f"{short(filename, 90)!r} {wrong} price extensions to verify. " + ". ".join(examples))
+      if rows:
+        groups[field].append((filename, keys, rows))
+
+    def subtotal(table, key, unique):
+      totals = {}
+      index = table[1].index(key)
+      for line, value, codes in table[2]:
+        code = codes[index]
+        if not code.strip() or code != code.strip() or (unique and code in totals):
+          return None
+        prior, start = totals.get(code, (0, line))
+        totals[code] = (prior + value, start)
+      return totals
+
+    with localcontext() as ctx:
+      ctx.prec = 96
+      for item in inputs:
+        examine(*item)
+      if len(groups["quantity"]) == len(groups["count"]) == 1:
+        left, right = groups["quantity"][0], groups["count"][0]
+        common = set(left[1]) & set(right[1])
+        if len(common) == 1:
+          key = next(iter(common))
+          a, b = subtotal(left, key, True), subtotal(right, key, False)
+          if a and b and a.keys() & b.keys():
+            diff = [k for k in a if k in b and a[k][0] != b[k][0]]
+            only_left = sum(k not in b and a[k][0] > 0 for k in a)
+            only_right = len(b.keys() - a.keys())
+            if diff or only_left or only_right:
+              examples = [f"line {a[k][1]} quantity {a[k][0]} vs {b[k][0]} from line {b[k][1]}"
+                          for k in diff[:3]]
+              reports.append(f"{short(left[0], 80)!r} quantity vs {short(right[0], 80)!r} "
+                             f"sum of counts by {short(key, 48)!r}. Unequal {len(diff)}, "
+                             f"positive summary only {only_left}, detail only {only_right}. "
+                             + ". ".join(examples))
+    return reports
+
   def inspect_contents(z, names, plan):
     required = plan.get("required", [])
     tables = plan.get("tables", {})
@@ -276,7 +370,7 @@ def inspect_deliverables(paths, originals=None, plans=None):
         tables = {prefix + n: spec for n, spec in tables.items()}
         break
     missing = [n for n in required if n not in lookup]
-    errors, details = [], []
+    errors, details, inputs = [], [], []
     if missing:
       errors.append("missing or empty at required path: " + short(missing, 520))
       candidates = [n for n in names if any(n.endswith("/" + key) for key in missing)]
@@ -310,6 +404,12 @@ def inspect_deliverables(paths, originals=None, plans=None):
             if len(matches) == 1:
               contract = matches[0]
           details.append(f"{label}: {parse_table(data, kind, contract)}")
+          if (name in tables and item.file_size <= 512 << 10 and len(inputs) < 16
+              and contract.get("fields") and len(contract["fields"]) <= 80):
+            try:
+              inputs.append((name, data.decode("utf-8-sig"), kind, contract["fields"]))
+            except UnicodeError:
+              pass
         elif kind == ".json":
           json.loads(data)
         elif kind == ".pdf" and (not data.startswith(b"%PDF-") or b"%%EOF" not in data[-4096:]):
@@ -326,6 +426,11 @@ def inspect_deliverables(paths, originals=None, plans=None):
         break
     if errors:
       raise ValueError(short(" | ".join(errors), 1600))
+    if inputs and len(inputs) == len(tables):
+      try:
+        warnings.extend(check_amounts(inputs))
+      except (ArithmeticError, ValueError, MemoryError):
+        warnings.append("Reconcile numeric fields separately.")
     return short(" | ".join(details), 1800) if details else ""
 
   def package(path, ext, plan=None, budget=None):
@@ -506,6 +611,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
       rows.append(f"FAIL {short(name)!r} {type(exc).__name__}: {short(exc, 1800)}")
       failed = True
   print("CHECK FAILED" if failed else "CHECK OK")
+  for note in warnings[:5]:
+    print("REVIEW AMOUNTS", short(note, 580))
   for row in rows:
     print(row)
   return int(failed)
