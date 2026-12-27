@@ -21,6 +21,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 10. When the package list also specifies a CSV or TSV header, `write_table` accepts data rows as arrays of strings in the displayed order. It supplies the header, quotes fields, parses the result back and applies the same structural checks used on the ZIP. A validation error leaves the source untouched. Full text writes and edits to those table names receive a review after saving. Appends, shell commands and edits through other applications do not trigger this review. Check the source quantities and marker columns before using `pack_delivery`. A companion marker can be present in the wrong column.
 
+11. For millimetre IFC4 briefs specifying IfcOpenShell 0.8.4, the first message includes an API example for project setup, placement in SI units and a check on the reopened file. It leaves the choice of elements, geometry, orientation and identifiers to the solver. Selected Python exceptions prompt a correction in the saved script. A clean schema check leaves coverage, clearances and actual routing to verify.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.

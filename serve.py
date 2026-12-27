@@ -47,6 +47,7 @@ import archive_plan
 import deliverables
 import geometry
 import handoff
+import ifc_guide
 import packing
 import reconcile
 import record_reader
@@ -925,6 +926,7 @@ class Agent:
     self.repeat_command = workflow.RepeatCommand()
     self.package = None
     self.row_tables = {}
+    self.ifc_reference = ifc_guide.reference(session.instruction)
     self.workdir = session.workdir
     self.paths = workflow.output_paths(session.instruction, session.workdir)
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
@@ -1066,6 +1068,7 @@ class Agent:
     ]
     if guidance := handoff.advice(self.handoff):
       self.messages[1]["content"] += "\n\n" + guidance
+    self.messages[1]["content"] += self.ifc_reference
     if self.workdir != self.session.workdir:
       self.messages[1]["content"] += (
           "\n\nEach bash command starts in " + self.workdir + ". File tools use the same "
@@ -1956,9 +1959,12 @@ class Agent:
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
     note = " (timed out)" if result.get("timed_out") else ""
+    hint = ""
+    if self.ifc_reference and not note and result["exit_code"]:
+      hint = ifc_guide.repair(result["output"] or "")
     return (
         "exit code"
-        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}{hint}"
     )
 
   async def inspect_records(self, path: str, query: str = "", start: int = 1,
