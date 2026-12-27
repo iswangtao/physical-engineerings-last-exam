@@ -984,6 +984,7 @@ class Agent:
     self.format_reminder = False
     self.root_writes = {}
     self.member_writes = {}
+    self.last_checklist_note = None
     self.row_tables = {}
     self.templates = {}
     self.workbooks = {}
@@ -1340,6 +1341,7 @@ class Agent:
             + "\nReconcile these with the brief. Repair required files with tools, then "
             "recheck their contents. For a remote MCP destination, verify through "
             "that service instead. Ignore optional or incorrectly inferred paths."
+            + self.checklist_note(repair=True)
         )
       if not self.amounts_reviewed and report.splitlines()[:2] == ["exit code 0", "CHECK OK"]:
         lines = report.splitlines()[2:]
@@ -2128,6 +2130,34 @@ class Agent:
     else:
       self.root_writes[name] = digest
 
+  def checklist_note(self, path=None, repair=False):
+    """Describe observed full writes only. External scripts can change any file."""
+    if not self.package or not self.member_writes:
+      return ""
+    members = self.package[1]
+    if path is not None and posixpath.basename(path) not in self.member_writes:
+      return ""
+    remaining = tuple(n for n in members if n not in self.member_writes)
+    if not remaining:
+      return ""
+    if not repair:
+      if len(remaining) * 2 > len(members) or remaining == self.last_checklist_note:
+        return ""
+      self.last_checklist_note = remaining
+    labels = ", ".join(remaining[:5])
+    if len(remaining) > 5:
+      labels += f" and {len(remaining)-5} more"
+    advice = (f"\nNo full write recorded for {labels}. Inspect any script outputs first. "
+              "Complete missing files from the source records before packing.")
+    if remaining[0] in self.templates:
+      advice += " Use write_workbook for the first file."
+    elif remaining[0] in self.row_tables:
+      advice += " Use write_table for the first file with the declared columns."
+    locations = {folder for folder, _ in self.member_writes.values()}
+    if len(locations) == 1:
+      advice += f" Earlier writes were in {next(iter(locations))!r}."
+    return advice
+
   async def prepare_workbooks(self, members):
     if not any(name.lower().endswith(".xlsx") for name in members):
       return ""
@@ -2176,7 +2206,7 @@ class Agent:
     if info["blank_cells"]:
       report += "\nReview blank cells: " + json.dumps(info["blank_cells"])
     report += self.pending_sheets(path)
-    return report + "\nVerify calculations, complete the other files and rebuild the ZIP."
+    return report + "\nVerify calculations, complete the other files and rebuild the ZIP." + self.checklist_note(path)
 
   def pending_sheets(self, path):
     empty = [name for name,count in self.workbooks[path]["rows"].items() if not count]
@@ -2208,6 +2238,8 @@ class Agent:
     command = packing.command(*self.package, source, plan, self.root_writes, self.member_writes)
     result = await self.bash(command, timeout_sec=30)
     if not result.startswith("exit code 0\n"):
+      if "ZIP unchanged. Checked " in result and "Missing" in result:
+        result += self.checklist_note(repair=True)
       if self.format_note and not self.format_reminder and ("Missing" in result or "Blank" in result):
         self.format_reminder = True
         result += self.format_note
@@ -2332,7 +2364,8 @@ class Agent:
     size = await self.session.write_file(self.path(path), text)
     self.remember_member(path, text)
     return (f"{path} now holds {size} bytes, {len(rows)} data rows. Check quantities. "
-            f"Use pack_delivery with source={source!r} when all files are ready there.")
+            f"Use pack_delivery with source={source!r} when all files are ready there."
+            + self.checklist_note(path))
 
   async def write_report(self, path: str, title: str, body: str) -> str:
     if not self.new_report:
@@ -2371,7 +2404,8 @@ class Agent:
     )
     self.remember_member(path, None if append else content)
     note = "" if append else self.table_note(path, content)
-    return f"{path} now holds {size} bytes" + note + self.workbook_reminder(path)
+    return (f"{path} now holds {size} bytes" + note + self.workbook_reminder(path)
+            + self.checklist_note(path))
 
   async def edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool = False
@@ -2402,7 +2436,8 @@ class Agent:
     changed = text.replace(old_text, new_text, -1 if replace_all else 1)
     await self.session.write_file(self.path(path), changed)
     self.remember_member(path, changed)
-    return f"replaced {count if replace_all else 1} occurrence(s) in {path}" + self.table_note(path, changed)
+    return (f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+            + self.table_note(path, changed) + self.checklist_note(path))
 
   def unread(self) -> list[dict[str, Any]]:
     """Returns tool result messages appended after the last assistant turn.
