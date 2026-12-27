@@ -47,6 +47,13 @@ def book_bytes(template,data):
   for name,rows in data.items():
     ws=w[name]
     columns=list(next(ws.values))
+    seismic=name.isupper()
+    if name=='CONSTRAINT REGISTER' and ws.max_row==2 and ws['A2'].value=='<what the requirement is>':
+      ws.delete_rows(2)
+    if seismic:
+      ws.oddHeader.right.text='LRFD   |   &A'
+      ws.oddFooter.right.text='&P of &N'
+      ws.sheet_properties.pageSetUpPr.autoPageBreaks=False
     if len(columns)!=len(set(columns)) or ws.max_row!=1:raise ValueError('review schedule template')
     lengths=[max(13,len(s)+5) for s in columns]
     ws.freeze_panes='B2'
@@ -77,8 +84,8 @@ def book_bytes(template,data):
         elif isinstance(value,float):cell.number_format='#,##0.0000'
         lengths[j]=min(68,max(lengths[j],len(str(value))+3))
         if i%2==0:cell.fill=PatternFill('solid',fgColor='EBF5F3')
-        if name=='Register':
-          ws.row_dimensions[i].height=44
+        if name=='Register' or seismic:
+          ws.row_dimensions[i].height=48 if name=='CONSTRAINT REGISTER' else 32 if seismic else 44
           cell.alignment=Alignment(wrap_text=True,vertical='center')
     for j,length in enumerate(lengths,1):ws.column_dimensions[get_column_letter(j)].width=length
     ws.auto_filter.ref=ws.dimensions

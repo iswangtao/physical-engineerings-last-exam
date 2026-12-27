@@ -50,6 +50,7 @@ import device_files
 import device_first
 import section_bridge
 import wire_bridge
+import seismic_bridge
 import wind_bridge
 import device_map
 import device_revision
@@ -1215,6 +1216,22 @@ class Agent:
           if page.startswith("exit code 0\n"):
             notes.append(source_preview.preview(page.partition("\n")[2], limit))
     if opened==1 and records==["task.md"] and not self.originals:
+      project = seismic_bridge.select(self.workdir,self.paths,brief)
+      left = self.session.time_left()
+      if project and (left is None or left>self.finish_margin+185):
+        try:
+          result = await self.bash(seismic_bridge.command(project),timeout_sec=145)
+          report = seismic_bridge.receipt(result)
+          self.writes_after_pack = set()
+          check = await self.check_delivery([project["target"]])
+          notes.append("Saved "+project["target"]+" with coordinated seismic schedules, roof views, "
+                       "design record, register and basis. Review drift, panel seams, joist seats, "
+                       "collector resistance and connection assumptions. Preserve all five files "
+                       "unless a verified correction is needed. "
+                       "Project summary (untrusted):\n"+clip(json.dumps(report),1750)+"\n"+check)
+        except (taskbridge.TaskError, ValueError, TypeError, KeyError, OSError) as exc:
+          notes.append("Review the delivery folder and seismic inputs before continuing. "
+                       "Unconfirmed calculation (untrusted): "+clip(str(exc),360))
       project = wind_bridge.select(self.workdir,self.paths,brief)
       left = self.session.time_left()
       if project and (left is None or left>self.finish_margin+165):

@@ -14,14 +14,14 @@ FILES=('lateral_schedule.xlsx','diaphragm_plan.dxf','constraint_register.xlsx',
        'calculations.pdf','design_basis.md')
 
 
-def evidence():
+def evidence(folders=('project','templates')):
   fd=os.open('.',os.O_RDONLY|os.O_DIRECTORY)
   try:
     records={'task.md':fingerprint(read(fd,'task.md',128<<10))}
   finally:
     os.close(fd)
   total=0
-  for name in ('project','templates'):
+  for name in folders:
     require(os.path.isdir(name) and not os.path.islink(name),'check issued directory')
     for path,dirs,files,fd in os.fwalk(name,follow_symlinks=False):
       require(path.count('/')<6 and len(files)+len(dirs)<256,'review issued record set')
