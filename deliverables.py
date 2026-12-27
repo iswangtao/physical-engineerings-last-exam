@@ -5,9 +5,19 @@ import posixpath
 import shlex
 
 
-def binary_hint(path: str) -> str:
+def binary_hint(path: str, members=()) -> str:
   """Explain how to create a binary file without writing text over it."""
-  ext = posixpath.splitext(path)[1].lower()
+  normalized = posixpath.normpath(path)
+  parts = normalized.split("/")
+  directory = path.endswith(("/", "/."))
+  ext = posixpath.splitext(normalized)[1].lower()
+  for parent in (parts if directory else parts[:-1]):
+    if (posixpath.splitext(parent)[1].lower() in (".xlsx", ".xlsm")
+        and (directory or not ext or any(posixpath.basename(n).casefold() == parent.casefold()
+                                         for n in members))):
+      return (f"{parent[:120]} must be a workbook file. Each sheet belongs inside the same file. "
+              "Use write_workbook for a supplied template, or create all sheets with openpyxl, "
+              "save once and reopen the workbook to check names and values.")
   for extensions, method in (
       (".docx .docm .doc .odt", "a document MCP tool or python-docx"),
       (".xlsx .xlsm .xls .ods", "a spreadsheet MCP tool or openpyxl"),
@@ -197,6 +207,33 @@ def inspect_deliverables(paths, originals=None, plans=None):
   legacy = {".doc", ".xls", ".ppt"}
   flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 
+  def drawing(data):
+    """Check the outer records only. Never infer that entities or layers are correct."""
+    if data.startswith(b"AutoCAD Binary DXF\r\n\x1a\x00"):
+      if len(data) <= 22:
+        raise ValueError("empty binary DXF")
+      return "binary DXF signature only, reopen with a CAD reader"
+    with io.BytesIO(data.removeprefix(b"\xef\xbb\xbf")) as stream:
+      section = end = eof = False
+      for count, code in enumerate(stream):
+        if count >= 400000:
+          raise ValueError("DXF inspection incomplete beyond 400000 pairs")
+        value = stream.readline()
+        if code.strip() != b"0":
+          continue
+        record = value.strip().upper()
+        if record == b"SECTION":
+          section = True
+        elif record == b"ENDSEC" and section:
+          end = True
+        elif record == b"EOF" and end:
+          eof = True
+          break
+    if not eof:
+      raise ValueError("expected DXF group 0 SECTION, ENDSEC and EOF in order. "
+                       "Generate the drawing with ezdxf and reopen it with ezdxf.readfile.")
+    return "DXF section markers present, geometry unchecked"
+
   def directory(path, root_fd, word):
     names = []
     seen = checked = documents = skipped = locks = 0
@@ -216,6 +253,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
           rel = prefix / item.name
           info = item.stat(follow_symlinks=False)
           if stat.S_ISDIR(info.st_mode):
+            if rel.suffix.lower() in (".xlsx", ".xlsm"):
+              raise ValueError(f"{short(rel)} is a directory. Save all sheets in a workbook file.")
             child = os.open(item.name, flags | os.O_DIRECTORY, dir_fd=fd)
             try:
               walk(child, rel, depth + 1)
@@ -446,6 +485,11 @@ def inspect_deliverables(paths, originals=None, plans=None):
         break
     missing = [n for n in required if n not in lookup]
     errors, details, inputs = [], [], []
+    folders = sorted({part for item in z.infolist() for part in item.filename.split("/")[:-1]
+                      if Path(part).suffix.lower() in (".xlsx", ".xlsm")})
+    if folders:
+      errors.append("workbooks stored as directories: " + short(folders, 200)
+                    + ". Save each as a single workbook file and rebuild the ZIP.")
     if options:
       present = [name for name in options if name in lookup]
       if not present:
@@ -509,9 +553,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
         elif kind == ".ifc" and (b"ISO-10303-21;" not in data[:4096]
                                 or b"END-ISO-10303-21;" not in data[-4096:]):
           raise ValueError("bad IFC STEP envelope")
-        elif kind == ".dxf" and not data.startswith(b"AutoCAD Binary DXF"):
-          if b"SECTION" not in data[:4096].upper() or b"EOF" not in data[-4096:].upper():
-            details.append(label + " lacks expected DXF markers, verify separately")
+        elif kind == ".dxf":
+          drawing(data)
       except Exception as exc:
         errors.append(f"{label}: {type(exc).__name__}: {short(exc, 520)}")
       if len(errors) >= 10:
@@ -641,6 +684,9 @@ def inspect_deliverables(paths, originals=None, plans=None):
       if stat.S_ISDIR(os.fstat(fd).st_mode):
         if plan_for(path).get("required_format") == "python":
           raise ValueError("expected a Python file, found a directory")
+        if not word and path.suffix.lower() in (".xlsx", ".xlsm"):
+          raise ValueError("expected a workbook file, found a directory. "
+                           "Save all sheets together with openpyxl or use write_workbook on a template.")
         return directory(path, fd, word)
       if word:
         raise ValueError("expected an output directory containing a Word document")
@@ -671,6 +717,10 @@ def inspect_deliverables(paths, originals=None, plans=None):
     prefix = f"{size} bytes, "
     if ext in office or ext in (".zip", ".ifczip", ".odt", ".ods", ".odp"):
       return prefix + package(source, ext, plan_for(path), budget)
+    if ext == ".dxf":
+      if size > 12 << 20:
+        return prefix + "DXF over 12 MiB, verify separately"
+      return prefix + drawing(source.read(size))
     head = source.read(4096)
     source.seek(max(0, size - 4096))
     tail = source.read(4096)

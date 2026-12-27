@@ -2657,6 +2657,12 @@ class Agent:
               "a scratch output path, reopen the result and check IFC4 with EXPRESS rules.")
     return pending
 
+  def file_hint(self, path: str) -> str:
+    members = list(self.paths)
+    for plan in self.plans.values():
+      members.extend(plan.get("required", []))
+    return deliverables.binary_hint(path, members)
+
   async def write_file(
       self, path: str, content: str, append: bool = False
   ) -> str:
@@ -2675,7 +2681,7 @@ class Agent:
         and not content.lstrip().upper().startswith("ISO-10303-21;")):
       return ("error: this file requires raw STEP. Use write_site_model with {} for the "
               "proposed site or write a complete IFC4 model beginning with ISO-10303-21;")
-    if hint := deliverables.binary_hint(path):
+    if hint := self.file_hint(path):
       if posixpath.basename(path) in self.templates:
         return "error: use write_workbook with computed rows. " + hint
       if self.new_report and path.lower().endswith(".docx"):
@@ -2708,7 +2714,7 @@ class Agent:
       Confirmation string or an error message if `old_text` is missing or
       ambiguous.
     """
-    if hint := deliverables.binary_hint(path):
+    if hint := self.file_hint(path):
       return "error: " + hint
     text = (await self.session.read_file(self.path(path))).decode("utf-8")
     count = text.count(old_text) if old_text else 0
