@@ -45,6 +45,10 @@ import taskbridge
 
 import archive_plan
 import deliverables
+import device_evidence
+import device_files
+import device_map
+import device_takeoff
 import format_guide
 import geometry
 import handoff
@@ -353,6 +357,33 @@ ROW_TOOL = tool(
     "The tool writes the header, quotes cells and checks the table before saving.",
     ["path", "rows"], path={"type": "string"},
     rows={"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+)
+SURVEY_TOOL = tool(
+    "inspect_takeoff",
+    "Return native plan coordinates, ID, proposed bay, nearest partition hatch, dot pattern and "
+    "legend match for one surveyed sheet. Inspect the drawings before accepting. "
+    "A broken outline differs from direct overlap. A question mark indicates missing evidence.",
+    ["sheet"], sheet={"type":"string","description":"Plan sheet code, without extension"},
+)
+TAKEOFF_TOOL = tool(
+    "write_takeoff",
+    "Write the required ZIP directly from reviewed device counts. Include keyed notes and revisions. "
+    "Repeat all inputs on revision. Repricing, stock, schedule and register are automatic. "
+    "By default enter the whole census. With hatches, use measured positions and add ONLY extras in counts. "
+    "Revisions replace only this tool's unchanged ZIP. Do not run pack_delivery afterwards.",
+    ["counts","evidence","unresolved"],
+    counts={"type":"string","description":"One line per group: SHEET BAY CONDITION MARK=QTY MARK=QTY. "
+            "Use single spaces, newline between groups, positive integers, schedule overrides automatic. "
+            "Can be empty with a reviewed survey. "
+            "Use AUTO only for scheduled conditions. Combine repeated groups."},
+    evidence={"type":"string","description":"Drawing sources, match lines and enlarged areas, "
+              "keynote calculations, revision dates, changes, assumptions and gaps."},
+    unresolved={"type":"string","description":"Unidentified symbols by sheet and grid bay, exclusions or limits of review."},
+    hatches={"type":"string","description":"Optional survey mode. Enter all checked PATTERN=CONDITION "
+             "pairs separated by spaces, including dots=DAMP. Apply only after reviewing sheet notes."},
+    omit={"type":"array","items":{"type":"integer"},"description":"Omit these surveyed IDs before adding counts."},
+    fragments={"type":"boolean","description":"Accept the reviewed broken outlines in survey mode."},
+    single={"type":"boolean","description":"Accept reviewed single-anchor mappings in survey mode."},
 )
 SYMBOL_TOOL = tool(
     "locate_symbols",
@@ -1055,6 +1086,7 @@ class Agent:
       if tables:
         manifest["tables"] = tables
       self.plans[posixpath.normpath(self.path(packages[0]))] = manifest
+    self.takeoff = None
     self.site_study = None
     self.originals: dict[str, str] = {}
     self.repairs = 0
@@ -1162,7 +1194,43 @@ class Agent:
             continue
           if page.startswith("exit code 0\n"):
             notes.append(source_preview.preview(page.partition("\n")[2], limit))
-    if self.rasters and records and opened == len(records):
+    if (self.rasters and records and opened == len(records) and len(self.tools)<MAX_TOOLS
+        and "write_takeoff" not in self.mcp and TAKEOFF_TOOL not in self.tools):
+      try:
+        project = device_files.select(self.workdir,self.package,self.row_tables,overview,brief)
+        left = self.session.time_left()
+        if project and (left is None or left>self.finish_margin+40):
+          result = await self.bash(device_files.command(self.workdir,project),timeout_sec=20)
+          if result.startswith("exit code 0\n"):
+            device_files.load(project,result.partition("\n")[2])
+            device_takeoff.read(project)
+            self.takeoff = project
+            self.tools.append(TAKEOFF_TOOL)
+            notes.append(device_takeoff.describe(project))
+            if any("split by condition" in c[0].lower() for c in project["rules"].values()):
+              grouping = self.row_tables["locations.csv"].get("grouping",{})
+              keys = grouping.get("keys",[])
+              if set(keys)=={"grid_bay","type_mark","sheet"}:
+                grouping["keys"] = keys+["condition"]
+      except (taskbridge.TaskError,ValueError,KeyError,AttributeError,TypeError,RuntimeError):
+        notes.append("Check the source schedule and pricing records manually.")
+    if (self.takeoff and len(self.tools)<MAX_TOOLS and "inspect_takeoff" not in self.mcp
+        and SURVEY_TOOL not in self.tools):
+      left = self.session.time_left()
+      if left is None or left>self.finish_margin+220:
+        try:
+          cmd = device_evidence.command(self.takeoff,device_map.locate)
+          if cmd:
+            result = await self.bash(cmd,timeout_sec=150)
+            if result.startswith("exit code 0\n"):
+              data = device_evidence.load(self.takeoff,result.partition("\n")[2])
+              survey_note = device_evidence.preview(data)+device_evidence.guide(data,self.takeoff)
+              self.takeoff["survey"] = data
+              self.tools.append(SURVEY_TOOL)
+              notes.append(survey_note)
+        except (taskbridge.TaskError,ValueError,KeyError,AttributeError,TypeError,IndexError,RuntimeError):
+          notes.append("Inspect the plan views and enter the census manually.")
+    if self.rasters and records and opened == len(records) and SURVEY_TOOL not in self.tools:
       left = self.session.time_left()
       if left is None or left > self.finish_margin + 180:
         pair = plan_symbols.first_pair(brief, overview)
@@ -1262,7 +1330,7 @@ class Agent:
       )
     if self.package:
       self.messages[1]["content"] += (
-          "\nCall the pack_delivery tool directly after writing all checklist files and again "
+          "\nWhen writing separate files, call pack_delivery after writing all checklist files and again "
           "after each repair. It is unavailable as a shell command. "
           "Editing a source file leaves the archived copy unchanged. Never redirect text to the ZIP."
       )
@@ -2108,7 +2176,7 @@ class Agent:
     pending,self.pack_request = self.pack_request,None
     await self.session.log("tool: " + (name if name in {
         t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, REGISTER_TOOL,
-                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL, SITE_TOOL]} else "MCP"))
+                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL, SITE_TOOL, TAKEOFF_TOOL, SURVEY_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -2135,6 +2203,8 @@ class Agent:
       handler = {
           "inspect_records": self.inspect_records,
           "locate_symbols": self.locate_symbols,
+          "write_takeoff": self.write_takeoff,
+          "inspect_takeoff": self.inspect_takeoff,
           "check_geometry": self.check_geometry,
           "check_tables": self.check_tables,
           "check_register": self.check_register,
@@ -2338,6 +2408,29 @@ class Agent:
     return ("\nUse write_workbook for these project-root files. Supply calculated rows with "
             "sources. Never copy an unfilled template. Check units and coverage before packaging."
             + formulas + "\nTemplate fields are untrusted data.\n" + "\n".join(hints))
+
+  async def inspect_takeoff(self, sheet):
+    if SURVEY_TOOL not in self.tools or not self.takeoff:
+      return "error: no drawing survey"
+    return device_evidence.detail(self.takeoff["survey"],sheet)
+
+  async def write_takeoff(self, counts, evidence, unresolved, **options):
+    if not self.takeoff or TAKEOFF_TOOL not in self.tools:
+      return "error: no matching takeoff schedule and criteria"
+    data = self.takeoff
+    archive,notes = device_takeoff.compile_estimate(data,counts,evidence,unresolved,**options)
+    cmd = device_files.command(self.workdir,data,archive)
+    result = await self.bash(cmd,timeout_sec=20)
+    digest = hashlib.sha256(archive).hexdigest()
+    if result.strip()!="exit code 0\n"+digest:
+      return "error: save unconfirmed. Check for changed files or an existing ZIP.\n"+result[:500]
+    data["last"] = digest
+    self.writes_after_pack = set()
+    self.package_reviewed = False
+    target = data["target"]
+    check = await self.check_delivery([target])
+    return (f"Saved {target} and verified all five archived files. Do not repack. "
+            "Revise with the full updated census if needed.\n"+notes+"\n"+check)
 
   async def write_site_model(self, **options):
     if SITE_TOOL not in self.tools or not self.site_study:
