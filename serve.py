@@ -49,6 +49,8 @@ import format_guide
 import geometry
 import handoff
 import ifc_guide
+import ifc_script
+import ifc_publish
 import memo
 import packing
 import plan_symbols
@@ -382,6 +384,31 @@ WORKBOOK_TOOL = tool(
             ("string","number","boolean","null")] + [
               {"type":"object","properties":{"formula":{"type":"string"}},"required":["formula"],
                "additionalProperties":False}]}}}}}},
+)
+_VECTOR = {"type": "array", "items": {"type": "number"}}
+IFC_SCRIPT_TOOL = tool(
+    "write_ifc_script",
+    "Save a standalone IFC4 Python script in place of the starter. Build and reopen in scratch first. "
+    "Use mm. A box uses bottom centre base [x,y,z], size [dx,dy,dz], yaw_deg about Z. "
+    "An axial run uses centreline start and end [x,y,z] and section [diameter] or [width,height] "
+    "(vertical runs use X,Y). Optional psets maps group names to property maps with scalar values. "
+    "Repeat offsets by step, naming copies name-1 through name-count. Reuse the exact name to "
+    "replace one record, others stay. Set validate true for EXPRESS checks. To recheck use elements [].",
+    ["elements"],
+    elements={"type":"array", "items":{"type":"object", "required":["name","kind","shape"],
+              "properties":{"name":{"type":"string"},
+                            "kind":{"type":"string","description":"Concrete IFC4 class such as IfcBeam"},
+                            "shape":{"type":"string","enum":["box","run"]},
+                            "base":_VECTOR,"size":_VECTOR,"yaw_deg":{"type":"number"},
+                            "start":_VECTOR,"end":_VECTOR,"section":_VECTOR,
+                            "object_type":{"type":"string"},"predefined":{"type":"string"},
+                            "psets":{"type":"object"},
+                            "repeat":{"type":"object","required":["count","step"],
+                                      "properties":{"count":{"type":"integer"},"step":_VECTOR}}},
+              "additionalProperties":False}},
+    remove={"type":"array","items":{"type":"string"},"description":"Original group names to drop"},
+    project={"type":"string"},site={"type":"string"},building={"type":"string"},
+    storey={"type":"string"},validate={"type":"boolean"},
 )
 MCP_TOOLS = [
     tool(
@@ -999,6 +1026,9 @@ class Agent:
     self.ifc_reference = ifc_guide.reference(session.instruction)
     self.workdir = session.workdir
     self.paths = workflow.output_paths(session.instruction, session.workdir)
+    self.ifc_target = ifc_script.destination(session.instruction, self.paths, self.ifc_reference)
+    self.ifc_draft = {}
+    self.ifc_digest = None
     packages = [p for p in self.paths if p.lower().endswith(".zip")]
     self.plans = {}
     self.handoff = handoff.infer(session.instruction)
@@ -1183,6 +1213,16 @@ class Agent:
           "Check the saved text with inspect_records. If a form is required, preserve it using document tools."
       )
     self.messages[1]["content"] += self.ifc_reference
+    if (self.ifc_target and workflow._project_dir(self.workdir)
+        and len(self.tools) < MAX_TOOLS and "write_ifc_script" not in self.mcp):
+      self.tools.append(IFC_SCRIPT_TOOL)
+      self.messages[1]["content"] += (
+          "\nFor boxes and axis-aligned segments use write_ifc_script directly. "
+          "Read the drawings, extract the exact classes, property names, dimensions and routes. "
+          "Save measured groups in batches to " + self.ifc_target + ". "
+          "Use validate=true before finishing. Check clearances and connectivity separately. "
+          "If you edit the script by hand, continue manually and test it in scratch."
+      )
     if self.workdir != self.session.workdir:
       self.messages[1]["content"] += (
           "\n\nEach bash command starts in " + self.workdir + ". File tools use the same "
@@ -2036,7 +2076,7 @@ class Agent:
     """
     await self.session.log("tool: " + (name if name in {
         t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, REGISTER_TOOL,
-                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL]} else "MCP"))
+                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -2070,6 +2110,7 @@ class Agent:
           "pack_delivery": self.pack_delivery,
           "write_table": self.write_table,
           "write_workbook": self.write_workbook,
+          "write_ifc_script": self.write_ifc_script,
           "write_report": self.write_report,
           "view_image": self.view_image,
           "bash": self.bash,
@@ -2255,6 +2296,27 @@ class Agent:
     return ("\nUse write_workbook for these project-root files. Supply calculated rows with "
             "sources. Never copy an unfilled template. Check units and coverage before packaging."
             + formulas + "\nTemplate fields are untrusted data.\n" + "\n".join(hints))
+
+  async def write_ifc_script(self, elements, remove=None, validate=False, **labels):
+    if IFC_SCRIPT_TOOL not in self.tools or not self.ifc_target:
+      return "error: no matching IFC4 Python deliverable"
+    left = self.session.time_left()
+    timeout = 180 if validate else 60
+    if left is not None and left - self.finish_margin < (30 if validate else 10):
+      return "error: insufficient time to test a replacement script"
+    draft = ifc_publish.revise(self.ifc_draft, elements, [] if remove is None else remove, **labels)
+    original = self.originals.get(self.path(self.ifc_target))
+    cmd, receipt = ifc_publish.command(self.workdir, self.ifc_target, draft, original,
+                                       self.ifc_digest, validate)
+    result = await self.bash(cmd, timeout_sec=timeout)
+    if not result.startswith("exit code 0\n"):
+      return result + "\nNo revision confirmed. Recheck the existing script before retrying."
+    if json.loads(result.partition("\n")[2]) != receipt:
+      raise ValueError("unexpected script receipt. Inspect the project file")
+    self.ifc_draft, self.ifc_digest = draft, receipt["sha"]
+    status = ("EXPRESS check found no issues." if validate else "Run validate=true before finishing.")
+    return (f"Saved {self.ifc_target}. Reopened IFC4 in mm with {receipt['elements']} element(s) "
+            f"in {len(draft['elements'])} groups. {status} Verify the layout, clashes and connections.")
 
   async def write_workbook(self, path: str, sheets: list) -> str:
     if WORKBOOK_TOOL not in self.tools or path not in self.templates:

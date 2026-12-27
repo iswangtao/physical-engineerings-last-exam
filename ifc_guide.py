@@ -33,7 +33,7 @@ print(len(log.statements), log.statements[:2])'''
 
 def reference(brief):
   text = " ".join(brief.lower().split())
-  if not (re.search(r"\bifcopenshell\s*==\s*0\.8\.4\b", text)
+  if not (re.search(r"\bifcopenshell\s*==\s*0\.8\.4\b(?!\.\d|[-+]\w)", text)
           and re.search(r"\bifc4\b", text)
           and re.search(r"\bmillimet(?:re|er) project units\b", text)):
     return ""
