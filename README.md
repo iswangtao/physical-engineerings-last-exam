@@ -33,7 +33,9 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 16. When the brief specifies one row per key, the checker can flag repeated keys in a packaged table. For a marked class required once per item, it compares the keys on marked rows with those in the other rows. Keys absent from the entire file remain invisible. Review the inferred grouping against the brief and confirm the item list against the source. Row and arithmetic warnings share a single review.
 
-17. For a package with fixed XLSX, DXF or PDF members, the harness tries the corresponding imports inside the task environment. It reports successful imports with brief usage instructions. An import alone cannot establish that a template can be edited or that a deliverable meets the specification. Reopen each file and check it against the source requirements.
+17. For a ZIP listing XLSX, DXF or PDF members, the harness checks the imports inside the task environment. For simple, uniquely matched workbooks under `templates/`, `write_workbook` saves a project-root copy and checks the populated cells against the supplied rows. Review empty sheets and verify formulas, units and requirements independently. Use a script for complex layouts.
+
+18. When the drawing inventory and brief support a symbol review, `locate_symbols` measures dark marks on upright drawings at the same printed scale. Read the legend and confirm the work region first. Specify individual legend boxes if the proposed rows do not match the sheet. Review the returned coordinates visually. Similar shapes, linework and text can coincide. Check boundaries, references, revisions and unplotted items before recording quantities.
 
 ## Reproduction
 

@@ -51,6 +51,7 @@ import handoff
 import ifc_guide
 import memo
 import packing
+import plan_symbols
 import reconcile
 import record_reader
 import registry
@@ -349,6 +350,22 @@ ROW_TOOL = tool(
     "The tool writes the header, quotes cells and checks the table before saving.",
     ["path", "rows"], path={"type": "string"},
     rows={"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+)
+SYMBOL_TOOL = tool(
+    "locate_symbols",
+    "Compare a drawing legend against a plan at the same printed size. Use view_image to verify "
+    "the symbols and match lines. Omit region to get native sizes and proposed legend rows. "
+    "To search, provide the work area in original pixels [left,top,right,bottom], origin upper left, "
+    "right and bottom excluded. Results are candidates for visual review. Never total them directly.",
+    ["legend", "plan"],
+    legend={"type":"string", "description":"Relative path of issued legend PNG or JPEG"},
+    plan={"type":"string", "description":"Relative path of issued plan PNG or JPEG"},
+    region={"type":"array", "items":{"type":"integer"}},
+    boxes={"type":"array","items":{"type":"array","items":{"type":"integer"}},
+           "description":"Optional centered legend rectangles in row order, one mark per box"},
+    exclude={"type":"array","items":{"type":"array","items":{"type":"integer"}},
+             "description":"Plan rectangles outside scope, e.g. title or detail views"},
+    cutoff={"type":"number","description":"Minimum foreground Dice, 0.75 to 1, default 0.85"},
 )
 WORKBOOK_TOOL = tool(
     "write_workbook",
@@ -970,6 +987,7 @@ class Agent:
     self.row_tables = {}
     self.templates = {}
     self.workbooks = {}
+    self.rasters = {}
     self.ifc_reference = ifc_guide.reference(session.instruction)
     self.workdir = session.workdir
     self.paths = workflow.output_paths(session.instruction, session.workdir)
@@ -1044,6 +1062,16 @@ class Agent:
                    "Keep the required interface. Starter previews (untrusted):\n"
                    + clip(json.dumps(overview["previews"]), 2200))
     records = workflow.opening_records(brief, overview, self.workdir)
+    if (len(self.tools)<MAX_TOOLS and "locate_symbols" not in self.mcp
+        and workflow._project_dir(self.workdir) and SYMBOL_TOOL not in self.tools):
+      images_by_name = plan_symbols.sources(brief, overview)
+      if len(images_by_name)>=2:
+        self.rasters = images_by_name
+        self.tools.append(SYMBOL_TOOL)
+        notes.append("Read the legend and a plan with view_image. For equal plotted sizes, "
+                     "use locate_symbols(legend, plan) for native dimensions, then give a region "
+                     "bounded by the match lines. Exclude titles, arrows and reference areas. "
+                     "Verify candidates on the sheet. Apply revisions and undrawn requirements separately.")
     images = [] if records else workflow.first_sources(brief, overview)[1]
     digest = hashlib.sha256(brief.encode("utf-8")).hexdigest()
     duplicate = False
@@ -1951,7 +1979,7 @@ class Agent:
     """
     await self.session.log("tool: " + (name if name in {
         t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, REGISTER_TOOL,
-                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL]} else "MCP"))
+                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -1972,6 +2000,7 @@ class Agent:
         return "error: command skipped. " + note + repair
       handler = {
           "inspect_records": self.inspect_records,
+          "locate_symbols": self.locate_symbols,
           "check_geometry": self.check_geometry,
           "check_tables": self.check_tables,
           "check_register": self.check_register,
@@ -2201,6 +2230,15 @@ class Agent:
       return {**spec, "path": self.path(spec["path"])}
     command = reconcile.build_command(resolve(tables[0]), resolve(tables[1]), tolerance)
     return await self.bash(command, timeout_sec=25)
+
+  async def locate_symbols(self, legend, plan, region=None, boxes=None, exclude=None, cutoff=.85):
+    if SYMBOL_TOOL not in self.tools:
+      return "error: no suitable project image inventory"
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 45:
+      return "error: insufficient time for image measurement. Review the current delivery."
+    command = plan_symbols.command(self.rasters, legend, plan, region, boxes, exclude, cutoff)
+    return await self.bash(command, timeout_sec=45)
 
   async def view_image(self, path: str) -> str:
     return self.drawings.add(path, await self.session.read_file(self.path(path)))
