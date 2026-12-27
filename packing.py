@@ -21,7 +21,7 @@ def validate(target, names, source):
     raise ValueError("use distinct filenames at the archive root")
 
 
-def build(target, names, source, plan, root_writes=None):
+def build(target, names, source, plan, root_writes=None, member_writes=None):
   from contextlib import redirect_stdout
   import hashlib
   import io
@@ -62,6 +62,7 @@ def build(target, names, source, plan, root_writes=None):
 
   parent, _, leaf = target.rpartition("/")
   recovered = False
+  combined = False
   if root_writes and source == parent and parent and set(root_writes) == set(names):
     # Only a request for an empty destination can refer to the wrong side
     # of the transfer. Never mix files from two possible drafts.
@@ -117,6 +118,35 @@ def build(target, names, source, plan, root_writes=None):
         if recovered and hashlib.sha256(data).hexdigest() != root_writes[name]:
           raise ValueError("project file changed after write, inspect before packing: " + name)
         files[name] = data
+    # Only combine a complete, unique set of full writes for a new ZIP.
+    # A complete explicitly chosen directory always takes precedence.
+    if (missing and not empty and files and parent and source in (".", parent)
+        and member_writes and set(member_writes) == set(names)):
+      other = parent if source == "." else "."
+      if any(member_writes[n][0] != (other if n in missing else source) for n in names):
+        incomplete(missing, empty)
+      alternate = directory(other)
+      try:
+        for name in files:
+          try:
+            os.stat(name, dir_fd=alternate, follow_symlinks=False)
+          except FileNotFoundError:
+            continue
+          raise ValueError("competing member in both directories: " + name)
+        for name in missing:
+          with regular(alternate, name) as handle:
+            data = handle.read(remaining + 1)
+          if len(data) > remaining or not data.strip():
+            raise ValueError("blank or oversized member: " + name)
+          files[name] = data
+          remaining -= len(data)
+        for name, data in files.items():
+          if hashlib.sha256(data).hexdigest() != member_writes[name][1]:
+            raise ValueError("member changed after write, inspect before packing: " + name)
+        recovered = combined = True
+        missing.clear()
+      finally:
+        os.close(alternate)
     if missing or empty:
       incomplete(missing, empty)
   finally:
@@ -174,11 +204,13 @@ def build(target, names, source, plan, root_writes=None):
   finally:
     os.close(dest)
   print("Packed and reopened", len(names), "files at", target)
-  if recovered:
+  if combined:
+    print("Combined verified writes from the project root and destination for a new ZIP.")
+  elif recovered:
     print("The destination had no files. Used the complete, byte-verified set written in the project root.")
 
 
-def command(target, names, source, plan=None, root_writes=None):
+def command(target, names, source, plan=None, root_writes=None, member_writes=None):
   validate(target, names, source)
   plan = plan or {"required": names}
   if plan.get("required") != names:
@@ -186,7 +218,7 @@ def command(target, names, source, plan=None, root_writes=None):
   code = (inspect.getsource(parse_table) + "\n"
           + inspect.getsource(inspect_deliverables) + "\n"
           + inspect.getsource(build)
-          + f"\nbuild({target!r}, {names!r}, {source!r}, {plan!a}, {root_writes!a})\n")
+          + f"\nbuild({target!r}, {names!r}, {source!r}, {plan!a}, {root_writes!a}, {member_writes!a})\n")
   if len(code.encode())>90000:
     raise ValueError("check this package manually before replacing it")
   return "python3 -IBS -c " + shlex.quote(code)

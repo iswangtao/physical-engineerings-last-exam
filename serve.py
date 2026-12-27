@@ -953,6 +953,7 @@ class Agent:
     self.format_note = ""
     self.format_reminder = False
     self.root_writes = {}
+    self.member_writes = {}
     self.row_tables = {}
     self.ifc_reference = ifc_guide.reference(session.instruction)
     self.workdir = session.workdir
@@ -2042,13 +2043,24 @@ class Agent:
     return await self.bash(command, timeout_sec=25)
 
   def remember_member(self, path, text):
-    """Keep only hashes of complete member writes in a single unambiguous directory."""
-    if not self.package or self.root_writes is None:
+    """Keep hashes of full writes. Conflicting locations disable automatic recovery."""
+    if not self.package:
       return
     name = posixpath.basename(path)
     if name not in self.package[1]:
       return
     relative = posixpath.relpath(self.path(path), self.workdir)
+    if self.member_writes is not None:
+      folder = posixpath.dirname(relative) or "."
+      previous = self.member_writes.get(name)
+      if (text is None or ".." in path.split("/")
+          or folder not in (".", posixpath.dirname(self.package[0]))
+          or (previous and previous[0] != folder)):
+        self.member_writes = None
+      else:
+        self.member_writes[name] = (folder, hashlib.sha256(text.encode()).hexdigest())
+    if self.root_writes is None:
+      return
     if relative != name or ".." in path.split("/"):
       self.root_writes = None
     elif text is None:
@@ -2061,7 +2073,7 @@ class Agent:
     if not self.package:
       return "error: no fixed package plan for this project"
     plan = self.plans[posixpath.normpath(self.path(self.paths[0]))]
-    command = packing.command(*self.package, source, plan, self.root_writes)
+    command = packing.command(*self.package, source, plan, self.root_writes, self.member_writes)
     result = await self.bash(command, timeout_sec=30)
     if not result.startswith("exit code 0\n"):
       if self.format_note and not self.format_reminder and ("Missing" in result or "Blank" in result):
@@ -2074,6 +2086,9 @@ class Agent:
     report = await self.check_delivery(self.paths)
     if "Used the complete, byte-verified set" in result:
       report += "\nPacked from verified project-root writes. Use source='.' for revisions."
+    if "Combined verified writes" in result:
+      report += ("\nPacked verified files from both project root and destination. "
+                 "For revisions, collect all files in one folder and specify that source.")
     return report
 
   async def check_delivery(self, paths: list[str]) -> str:
