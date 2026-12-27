@@ -47,6 +47,7 @@ import archive_plan
 import deliverables
 import device_evidence
 import device_files
+import section_bridge
 import device_map
 import device_takeoff
 import format_guide
@@ -418,6 +419,16 @@ WORKBOOK_TOOL = tool(
                "additionalProperties":False}]}}}}}},
 )
 _VECTOR = {"type": "array", "items": {"type": "number"}}
+SECTIONS_TOOL = tool(
+    "write_sections",
+    "Create the whole ZIP from the issued guide sections, calculated design basis, "
+    "register and findings. Use {} to save the proposed design. Optional additions "
+    "are final contract text. Repeat every addition when revising this tool's unchanged ZIP.",
+    [], additions={"type":"array","items":{"type":"object","required":["section","part","text"],
+        "properties":{"section":{"type":"string","description":"Section number with spaces"},
+                      "part":{"type":"string","enum":["1","2","3"]},
+                      "text":{"type":"string","description":"One final paragraph"}}}},
+)
 SITE_TOOL = tool(
     "write_site_model",
     "Save the computed campus in the required STEP file. Use {} for the proposed layout. "
@@ -1087,6 +1098,7 @@ class Agent:
         manifest["tables"] = tables
       self.plans[posixpath.normpath(self.path(packages[0]))] = manifest
     self.takeoff = None
+    self.section_study = None
     self.site_study = None
     self.originals: dict[str, str] = {}
     self.repairs = 0
@@ -1194,6 +1206,25 @@ class Agent:
             continue
           if page.startswith("exit code 0\n"):
             notes.append(source_preview.preview(page.partition("\n")[2], limit))
+    if (duplicate and records==["task.md"] and len(self.tools)<MAX_TOOLS
+        and "write_sections" not in self.mcp and SECTIONS_TOOL not in self.tools):
+      project = section_bridge.select(self.workdir,self.paths,brief)
+      left = self.session.time_left()
+      if project and (left is None or left>self.finish_margin+60):
+        try:
+          result = await self.bash(section_bridge.command(project),timeout_sec=45)
+          proposal = section_bridge.report(result,project)
+          self.section_study = project
+          self.tools.append(SECTIONS_TOOL)
+          notes.append("Proposed edits from the task-order scope and current SEC guides. "
+                       "Calculations use the coordination model, schedules and study methods. "
+                       "Review clause selections, excluded items, ratings and room changes. "
+                       "No output saved yet. Call write_sections with {} now for the full "
+                       "DOCX and workbook ZIP at "+project["target"]+". Inspect before finishing. "
+                       "Do not create TXT files or repack.\nUntrusted project summary:\n"
+                       +clip(json.dumps(proposal),2800))
+        except (taskbridge.TaskError, ValueError, TypeError, KeyError, OSError):
+          notes.append("Check the current guide sections, transmittal and design basis manually.")
     if (self.rasters and records and opened == len(records) and len(self.tools)<MAX_TOOLS
         and "write_takeoff" not in self.mcp and TAKEOFF_TOOL not in self.tools):
       try:
@@ -2176,7 +2207,7 @@ class Agent:
     pending,self.pack_request = self.pack_request,None
     await self.session.log("tool: " + (name if name in {
         t["function"]["name"] for t in [*TOOLS, GEOMETRY_TOOL, TABLE_TOOL, REGISTER_TOOL,
-                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL, SITE_TOOL, TAKEOFF_TOOL, SURVEY_TOOL]} else "MCP"))
+                                        PACK_TOOL, ROW_TOOL, REPORT_TOOL, WORKBOOK_TOOL, SYMBOL_TOOL, IFC_SCRIPT_TOOL, SITE_TOOL, TAKEOFF_TOOL, SURVEY_TOOL, SECTIONS_TOOL]} else "MCP"))
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
@@ -2203,6 +2234,7 @@ class Agent:
       handler = {
           "inspect_records": self.inspect_records,
           "locate_symbols": self.locate_symbols,
+          "write_sections": self.write_sections,
           "write_takeoff": self.write_takeoff,
           "inspect_takeoff": self.inspect_takeoff,
           "check_geometry": self.check_geometry,
@@ -2371,6 +2403,8 @@ class Agent:
   async def prepare_workbooks(self, members):
     if not any(name.lower().endswith(".xlsx") for name in members):
       return ""
+    if section_bridge.select(self.workdir,self.paths,self.session.instruction):
+      return ""
     result = await self.bash(workbook.command(members), timeout_sec=15)
     if not result.startswith("exit code 0\n"):
       return ""
@@ -2408,6 +2442,19 @@ class Agent:
     return ("\nUse write_workbook for these project-root files. Supply calculated rows with "
             "sources. Never copy an unfilled template. Check units and coverage before packaging."
             + formulas + "\nTemplate fields are untrusted data.\n" + "\n".join(hints))
+
+  async def write_sections(self, additions=None):
+    project = self.section_study
+    if not project or SECTIONS_TOOL not in self.tools:
+      return "error: no current task-order calculation"
+    result = await self.bash(section_bridge.command(project,additions),timeout_sec=55)
+    report = section_bridge.report(result,project)
+    self.writes_after_pack = set()
+    self.package_reviewed = False
+    target = project["target"]
+    check = await self.check_delivery([target])
+    return ("Saved "+target+". Reopened each section and workbook. Do not repack. "
+            "Check technical selections separately.\n"+clip(json.dumps(report),2800)+"\n"+check)
 
   async def inspect_takeoff(self, sheet):
     if SURVEY_TOOL not in self.tools or not self.takeoff:

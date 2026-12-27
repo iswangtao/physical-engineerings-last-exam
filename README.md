@@ -59,6 +59,8 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 29. To count surveyed points, confirm the hatch meanings from the partition notes and supply `hatches` as space-separated `PATTERN=CONDITION` pairs in `write_takeoff`. With this option, `counts` supplies only additions to the survey. Pass `omit` as an array of integer IDs to exclude superseded or duplicate positions. Set `single` or `fragments` only after checking one-anchor fits or broken outlines. The basis records excluded points. Account manually for unlocated points, unclassified shapes, undrawn requirements and change notices. Subsequent calls need the full set of options and corrections.
 
+30. When the brief calls for a set of tailored guide sections and an electrical design workbook, check the proposed scope and calculations against the transmittal, directives and coordination model. The section compiler reads three-part SpecsIntact XML, project schedules, Type C lamp data and the specified study methods. Use `write_sections` to save the proposed package. Send every supplemental paragraph again when revising. A revision can replace only an unchanged package from this tool. Unsupported layouts and missing inputs require manual work. Review removed choices, remaining boilerplate, cross-references, room layouts, selectivity and branch voltage drops separately.
+
 ## Reproduction
 
 The [competition kit](https://github.com/google-research/ple) provides the WebSocket evaluator, Docker build and development tasks. Run from the kit checkout with dependencies installed and a separate working copy of this repository. Use an authorized endpoint serving the declared model and configure the actual judge. Keep local configuration outside the checkout.
