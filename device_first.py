@@ -2,6 +2,9 @@
 from collections import Counter
 import re
 
+import device_allowances
+import device_changes
+
 
 def opening(project):
   survey=project["survey"]
@@ -47,7 +50,15 @@ def opening(project):
            "from other details on that sheet. Broken outlines require at least 98% two-way proximity. "
            "Check enlarged views, match lines and the tentative marks against the sheets before purchase.\n\n"
            "Partition sheet "+names[0]+". "+key["evidence"])
-  extra,method,pending=keynotes(project,layout,dict(x.split("=") for x in combos))
+  hatches=dict(x.split("=") for x in combos)
+  extra,method,pending=keynotes(project,layout,hatches)
+  applied=None
+  correction=device_changes.substitution(project,layout,hatches)
+  if correction:
+    removed,added,explanation,applied=correction
+    extra.extend(added)
+    weak+=removed
+    details+="\n\n"+explanation
   if method:
     details+="\n\n"+method
   questions=["Unlabelled shapes without a unique legend match carry no quantity. "
@@ -59,9 +70,9 @@ def opening(project):
       questions.append(f"Check legend row {row}. The schedule-wide assignment gives "
                        f"{rec['unique']}, the nearest isolated label gives {rec['mark']}.")
   for path in sorted(project["documents"]):
-    if path.startswith("addenda/"):
+    if path.startswith("addenda/") and path!=applied:
       questions.append(f"Review {path} against the affected views. Changes pending confirmation.")
-  return dict(counts=extra,evidence=details,unresolved="\n\n".join(questions),
+  return dict(counts=device_allowances.combine(extra),evidence=details,unresolved="\n\n".join(questions),
               hatches=key["key"],single=True,fragments=True,omit=weak)
 
 
@@ -72,6 +83,7 @@ def guide(project):
           "Enter only unplotted allowances and replacement quantities in counts, all together. "
           "Use omit for deletions. Current exclusions "+str(fields["omit"])+". "
           "Existing extras to retain unless superseded:\n"+(fields["counts"] or "None")+"\n"
+          +"Recorded adjustments and assumptions:\n"+fields["evidence"][-1900:]+"\n"
           +fields["unresolved"][:1250]+"\n"
           "Do not repeat the survey, pack the ZIP again or create loose files. "
           "If no change is supported, report the outstanding checks.")
@@ -85,23 +97,32 @@ def keynotes(project,layout,hatches):
         continue
       groups.setdefault(item["text"],[]).append((sheet,item["id"]))
   if not groups or len(groups)>20:
-    return "", "", ""
+    return [], "", ""
   rows=[]
   included=[]
   pending=[]
+  used=set()
   for note,refs in groups.items():
     source=", ".join(f"{s} note {n}" for s,n in refs)
     result=bay_devices(project,layout,note,refs,hatches)
     if result:
+      category="bay"
+    else:
+      result=device_allowances.exits(project,layout,note,refs,hatches)
+      category="exit"
+      if not result:
+        result=device_allowances.plant(project,layout,note,refs)
+        category="outlet" if "RECEPTACLE" in note else "floor"
+    if result:
+      if category in used:
+        return [], "", "Check repeated keynote scopes before adding equipment allowances."
+      used.add(category)
       additions,basis=result
       rows.extend(additions)
       included.append(f"{source}. {basis}")
     else:
       pending.append(f"{source}. {note.capitalize()}")
-  # Several instructions for the same host or item need a deliberate scope decision.
-  if len(included)>1:
-    return "", "", "Check multiple bay allowances and any overlap before adding them."
-  return "\n".join(rows),"\n\n".join(included),"\n\n".join(pending)
+  return rows,"\n\n".join(included),"\n\n".join(pending)
 
 
 def bay_devices(project,layout,note,refs,hatches):

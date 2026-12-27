@@ -8,13 +8,17 @@ import shlex
 import zlib
 
 import device_hatches
+import device_cloud
+import device_dates
+import device_doors
+import device_equipment
 import device_labels
 import device_notes
 import device_survey
 import workflow
 
 
-def survey(legend,plans,marks,partition):
+def survey(legend,plans,marks,partition,plant):
   import base64
   import json
   import zlib
@@ -48,6 +52,31 @@ def survey(legend,plans,marks,partition):
     except (ImportError,AttributeError,ValueError,TypeError,ArithmeticError,KeyError,
             IndexError,RuntimeError,OSError):
       layout={}
+  if layout.get("legend"):
+    def capture(fn,*args):
+      try:
+        return fn(*args)
+      except (ImportError,AttributeError,ValueError,TypeError,ArithmeticError,KeyError,
+              IndexError,RuntimeError,OSError):
+        return None
+    if plant and layout.get("frame"):
+      data=capture(equipment,plant,partition,layout["frame"])
+      if data:
+        layout["equipment"]=data
+    schedule=capture(doors,partition)
+    if schedule:
+      layout["doors"]=schedule
+    changes={}
+    for sheet,path in plans.items():
+      if "power" in path.lower() and len(pages[sheet].get("views",[]))==1:
+        mark=capture(cloud,path)
+        if mark and mark.get("tag"):
+          dated=capture(revisions,path)
+          if dated:
+            mark["revisions"]=dated
+          changes[sheet]=mark
+    if changes:
+      layout["clouds"]=changes
   raw = json.dumps([labels,pages,layout],separators=(",",":"),allow_nan=False).encode()
   result=base64.b64encode(zlib.compress(raw,9)).decode()
   if len(raw)>500000 or len(result)>29000:
@@ -66,8 +95,11 @@ def command(project, locator=None):
   partition=None
   if locator and len(partitions)==1:
     partition=partitions[0]
-    functions.extend([locator,device_hatches.classify,device_notes.read_notes])
-  args=legends[0],plans,sorted(project["schedule"]),partition
+    functions.extend([locator,device_hatches.classify,device_notes.read_notes,
+                      device_equipment.equipment,device_doors.doors,device_cloud.cloud,device_dates.revisions])
+  plant=[p for p in project["sheets"].values() if re.search("equipment[ _-]+plan",p,re.I)]
+  candidate=plant[0] if len(plant)==1 and workflow._safe_name(plant[0]) else None
+  args=legends[0],plans,sorted(project["schedule"]),partition,candidate
   code=("\n".join(map(inspect.getsource,functions))+"\ntry:\n  survey"+repr(args)
         +"\nexcept Exception as e:\n  raise SystemExit(str(e)[:200])")
   cmd="OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 -IB -c "+shlex.quote(code)
@@ -205,6 +237,7 @@ def reviewed(project,hatches,omit,fragments,single,points=None):
   measured=Counter()
   skipped=defaultdict(list)
   uncertain=[]
+  on_axis=[]
   for r in data["entries"]:
     flag=r["flag"]
     mark=r["mark"]
@@ -227,6 +260,8 @@ def reviewed(project,hatches,omit,fragments,single,points=None):
     if reason:
       skipped[reason].append(locator)
       continue
+    if "axis" in flag.split(","):
+      on_axis.append(locator)
     if flag or r["quality"]=="single" or r["broken"]:
       uncertain.append(locator)
     measured[r["sheet"],mark,r["bay"],code]+=1
@@ -241,6 +276,9 @@ def reviewed(project,hatches,omit,fragments,single,points=None):
         "Condition key — "+", ".join(k+" "+v for k,v in sorted(chosen.items()))+".",
         f"Included {sum(measured.values())} plotted candidates before manual allowances. "
         "Reference and match-line symbols, revision boundaries and nearby shapes require particular care."]
+  if on_axis:
+    text.append("Provisional west or south bay for symbols within the registration tolerance of a "
+                "structural axis. Keep one count per symbol. Review "+", ".join(on_axis)+".")
   if uncertain:
     text.append("Check alignment, outlines or boundaries at "+", ".join(uncertain)+".")
   for reason,rows in sorted(skipped.items()):

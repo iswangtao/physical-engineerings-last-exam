@@ -227,7 +227,10 @@ def locate(partition,plans,survey):
     bay=letter+str(1+sum(j<v for v in yy))
     if any(abs(i-x)<=guard for x in xx) or any(abs(j-y)<=guard for y in yy):
       flags.append('axis')
-      bay='?'
+      # The symbol is present even when its bay is uncertain.
+      # Place a near-axis centre on the west or south side and flag it for review.
+      letter='ABCDEFGHJKLMNPQRSTUVWXYZ'[sum(i>v+guard for v in xx)]
+      bay=letter+str(1+sum(j<v-guard for v in yy))
     close=sorted((abs((i if k[0]=='X' else j)-pos),k) for k,(pos,kind) in walls.items())
     wall=close[0][1]
     if close[1][0]-close[0][0]<=2*guard:
@@ -248,7 +251,13 @@ def locate(partition,plans,survey):
           i,j=c+(x-a)/scale,e+(y-d)/scale
           bay,wall,dots=mapped(i,j,5 if quality=='single' else 3,flags)
         entries.append([row,x,y,bay,wall,dots,','.join(flags)])
-    return dict(quality=transform[-1] if transform else '?',hits=entries)
+    item=dict(quality=transform[-1] if transform else '?',hits=entries)
+    if transform:
+      a,c,scale,d,e,quality=transform
+      left,top,right,bottom=view["region"]
+      item["bounds"]=[round(float(q),2) for q in (c+(left-a)/scale,e+(top-d)/scale,
+                                                  c+(right-a)/scale,e+(bottom-d)/scale)]
+    return item
 
   require(isinstance(plans,dict) and len(plans)<=16 and isinstance(survey,dict),'plan count')
   ink,blue=load(partition)
@@ -317,4 +326,4 @@ def locate(partition,plans,survey):
       if candidates and max(candidates)<=1.005*min(candidates):
         fits[n]=(x,xr,median(candidates),y,yr,'single')
     result[key]=[produce(v,h) for v,h in zip(views,fits)]
-  return dict(walls=walls,axes=dict(x=xx,y=yy),sheets=result)
+  return dict(walls=walls,axes=dict(x=xx,y=yy),sheets=result,frame=[l,t,r,b])
