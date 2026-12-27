@@ -293,6 +293,7 @@ def inspect_deliverables(paths, originals=None, plans=None):
 
   warnings = []
   row_notes = []
+  revisions = []
 
   def check_groups(text, kind, rule):
     """Locate repeated keys and missing companion rows without copying cell data into the report."""
@@ -434,12 +435,14 @@ def inspect_deliverables(paths, originals=None, plans=None):
     required = plan.get("required", [])
     options = plan.get("alternatives", [])
     tables = plan.get("tables", {})
+    recent = plan.get("revisions", {})
     lookup = set(names)
     for prefix in plan.get("prefixes", []):
       if names and all(name.startswith(prefix) for name in names):
         required = [prefix + n for n in required]
         options = [prefix + n for n in options]
         tables = {prefix + n: spec for n, spec in tables.items()}
+        recent = {prefix + n: digest for n, digest in recent.items()}
         break
     missing = [n for n in required if n not in lookup]
     errors, details, inputs = [], [], []
@@ -515,6 +518,25 @@ def inspect_deliverables(paths, originals=None, plans=None):
         break
     if errors:
       raise ValueError(short(" | ".join(errors), 1600))
+    # Compare only known full writes after a successful pack. A shell command
+    # may have changed the source again, so a mismatch calls for review.
+    if recent:
+      remaining = 32 << 20
+      for name in required + options:
+        if name not in recent or name not in lookup:
+          continue
+        member = z.getinfo(name)
+        if member.file_size > remaining:
+          revisions.append(f"Compare {short(name, 100)!r} manually. Revision check size limit reached.")
+          continue
+        remaining -= member.file_size
+        digest = hashlib.sha256()
+        with z.open(member) as stream:
+          for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+        if digest.hexdigest() != recent[name]:
+          revisions.append(f"ZIP member {short(name, 100)!r} differs from the last recorded full write. "
+                           "Check the intended revision before repacking.")
     if inputs and len(inputs) == len(tables):
       try:
         warnings.extend(check_amounts(inputs))
@@ -700,6 +722,8 @@ def inspect_deliverables(paths, originals=None, plans=None):
       rows.append(f"FAIL {short(name)!r} {type(exc).__name__}: {short(exc, 1800)}")
       failed = True
   print("CHECK FAILED" if failed else "CHECK OK")
+  for note in revisions[:5]:
+    print("REVIEW PACKAGE", short(note, 360))
   for note in warnings[:5]:
     print("REVIEW AMOUNTS", short(note, 580))
   for note in row_notes[:5]:

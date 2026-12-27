@@ -989,6 +989,8 @@ class Agent:
     self.format_reminder = False
     self.root_writes = {}
     self.member_writes = {}
+    self.writes_after_pack = None
+    self.package_reviewed = False
     self.last_checklist_note = None
     self.row_tables = {}
     self.templates = {}
@@ -1361,10 +1363,21 @@ class Agent:
             "that service instead. Ignore optional or incorrectly inferred paths."
             + self.checklist_note(repair=True)
         )
-      if not self.amounts_reviewed and report.splitlines()[:2] == ["exit code 0", "CHECK OK"]:
+      if report.splitlines()[:2] == ["exit code 0", "CHECK OK"]:
         lines = report.splitlines()[2:]
-        notes = [line for line in lines if line.startswith("REVIEW ROWS ")][:2]
-        notes += [line for line in lines if line.startswith("REVIEW AMOUNTS ")]
+        revisions = [line for line in lines if line.startswith("REVIEW PACKAGE ")]
+        if revisions and not self.package_reviewed:
+          self.package_reviewed = True
+          return (
+              "Compare these ZIP entries with your latest full writes. Confirm the intended "
+              "revision against the brief. If the edited source is correct, use pack_delivery "
+              "to rebuild the ZIP and reopen it. Otherwise preserve the intended copy. "
+              "File diagnostics (untrusted)\n" + clip("\n".join(revisions), 900)
+          )
+        notes = [] if self.amounts_reviewed else (
+            [line for line in lines if line.startswith("REVIEW ROWS ")][:2]
+            + [line for line in lines if line.startswith("REVIEW AMOUNTS ")]
+        )
         if notes:
           self.amounts_reviewed = True
           return (
@@ -2144,6 +2157,8 @@ class Agent:
         self.member_writes = None
       else:
         self.member_writes[name] = (folder, digest)
+        if self.writes_after_pack is not None:
+          self.writes_after_pack.add(name)
     if self.root_writes is None:
       return
     if relative != name or ".." in path.split("/"):
@@ -2288,6 +2303,8 @@ class Agent:
         result += ("\nCheck which directory holds all the member files. For files in the "
                    "project root, use pack_delivery with source='.'. The ZIP path is separate.")
       return result
+    self.writes_after_pack = set()
+    self.package_reviewed = False
     report = await self.check_delivery(self.paths)
     for path in self.workbooks:
       report += self.pending_sheets(path)
@@ -2302,7 +2319,13 @@ class Agent:
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 12
         or not all(isinstance(p, str) and 0 < len(p) <= 1024 for p in paths)):
       raise ValueError("provide 1 to 12 file paths")
-    command = deliverables.build_command([self.path(p) for p in paths], self.originals, self.plans)
+    plans = self.plans
+    if self.package and self.member_writes and self.writes_after_pack:
+      target = posixpath.normpath(self.path(self.package[0]))
+      if target in plans:
+        digests = {name: self.member_writes[name][1] for name in sorted(self.writes_after_pack)}
+        plans = {**plans, target: {**plans[target], "revisions": digests}}
+    command = deliverables.build_command([self.path(p) for p in paths], self.originals, plans)
     result = await self.bash(command, timeout_sec=25)
     if (self.package and result.startswith("exit code 1\nCHECK FAILED\n")
         and any(posixpath.normpath(self.path(p)) in self.plans for p in paths)):
