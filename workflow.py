@@ -11,12 +11,16 @@ import shlex
 # Use only explicit output paths in the brief. A basename in a records system
 # may refer to an MCP folder rather than a local file.
 _OUTPUT = re.compile(
-    r"(?:\b(?:save(?:d)?|submit|deliver|write|put|export|return)\b"
+    r"(?:\b(?:save(?:d)?|submit|deliver|write|put|export|return|create|generate|"
+    r"produce|output|store|place|leave)\b"
     r"(?:\s+(?:it|the|your|final|finished|memo|record|letter|answer|deliverable|"
     r"report|response|document|file|work|as|to|at|in|under)){0,6}\s+"
-    r"|\b(?:script|file|document|package)\s+at\s+)"
+    r"|\b(?:script|file|document|package|deliverable)\s+(?:at|as)\s+)"
     r"[*`\x22']*(?P<path>(?:[\w./-]+/)?[\w.-]+\."
-    r"(?:zip|docx|xlsx|pptx|pdf|ifc|py|json|csv|txt|md))(?=[^\w-]|$)",
+    r"(?:zip|tar|tgz|gz|docx|docm|doc|xlsx|xlsm|xls|ods|csv|tsv|pptx|pptm|ppt|pdf|"
+    r"ifc|dxf|dwg|step|stp|stl|obj|glb|gltf|py|json|jsonl|xml|yaml|yml|toml|txt|md|"
+    r"rtf|html|htm|png|jpg|jpeg|tif|tiff|svg|shp|geojson|kml|kmz|dat|inp|out|mat|"
+    r"nc|h5|hdf5|parquet|log))(?=[^\w-]|$)",
     re.I,
 )
 
@@ -44,7 +48,7 @@ def output_paths(brief, workdir):
       a.endswith('/' + p) for a in absolute)]
   if not paths and re.search(r"\bsave\b[^.\n]{0,90}\bunder\s+[`*]*output/", brief, re.I):
     paths.append('output/')
-  return paths[:8]
+  return paths[:12]
 
 
 class RepeatCommand:

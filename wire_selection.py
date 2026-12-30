@@ -76,7 +76,7 @@ def catalog(files,pdfs,tables):
 
 def ground(ocpd):
   # NFPA 70 (2023), Table 250.122, copper, supported portion of the range.
-  check(15<ocpd<=2000,"check grounding range")
+  check(15<=ocpd<=2000,"check grounding range")
   return next(size for end,size in zip((20,60,100,200,300,400,500,600,800,1000,1200,1600,2000),
        "12 10 8 6 4 3 2 1 1/0 2/0 3/0 4/0 250".split()) if ocpd<=end).replace("250","250 kcmil")
 
@@ -165,7 +165,7 @@ def candidate_rows(c,book,basis,solve,occupancy):
         raw = dict(sets=sets,load=c['load'],design=c['design'],od=w['od'],cmil=w['cmil'],ccc=ccc,
                    wires=count,r=w['r'],material=mat,egc_od=wire['CU'][base]['od'])
         if bank:
-          if not solve.partial({code:raw}):continue
+          pass
         elif tray:
           rating = min(term,tray_rating(c,w,mat,occupancy,r,p,book))
         else:
@@ -178,6 +178,8 @@ def candidate_rows(c,book,basis,solve,occupancy):
         egc = next((s for s in a if a[s]+1e-6>=minimum),None)
         if egc is None:continue
         raw["egc_od"] = wire["CU"][egc]["od"]
+        if bank and not solve.partial({code:raw}):
+          continue
         trade = None
         if not (tray or bank):
           for diameter,(inside,area) in sorted(book['race'].items()):

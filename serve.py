@@ -1516,6 +1516,20 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      except openai.OpenAIError as exc:
+        await self.session.log(
+            f"model call failed: {type(exc).__name__}"
+        )
+        return await self.finish(
+            "The model endpoint failed before a complete solution was saved."
+        )
+      except Exception as exc:
+        await self.session.log(
+            f"workflow error: {type(exc).__name__}"
+        )
+        return await self.finish(
+            "The workflow was interrupted. Preserve and report any saved deliverables."
+        )
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -2358,6 +2372,9 @@ class Agent:
         ValueError,
         RuntimeError,
     ) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+    except Exception as exc:
+      # A local helper failure must not abort the session or discard saved files.
       return f"error: {type(exc).__name__}: {exc}"
 
   def path(self, path: str) -> str:

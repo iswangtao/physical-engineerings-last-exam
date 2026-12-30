@@ -100,32 +100,83 @@ def stage_a(lengths, thickness, height, fc_ksi, joint_k, solid=1.0, force=1.0):
 
 def geometry_grid(g,stop):
   import numpy as np
-  h=g['mesh_ft']
+  def finite(value):
+    try: number=float(value)
+    except (TypeError,ValueError): raise ValueError('geometry coordinate') from None
+    if not np.isfinite(number): raise ValueError('geometry coordinate')
+    return number
+  def corners(ring,label):
+    if not isinstance(ring,(list,tuple)) or len(ring)<5: raise ValueError(label+' ring')
+    pts=[(finite(p[0]),finite(p[1])) for p in ring if isinstance(p,(list,tuple)) and len(p)>=2]
+    if len(pts)!=len(ring): raise ValueError(label+' ring')
+    if abs(pts[0][0]-pts[-1][0])>1e-6 or abs(pts[0][1]-pts[-1][1])>1e-6:
+      raise ValueError(label+' ring is not closed')
+    body=pts[:-1]
+    if len(body)!=4 or len(set(body))!=4: raise ValueError('nonrectangular '+label)
+    xs=sorted({p[0] for p in body}); ys=sorted({p[1] for p in body})
+    if len(xs)!=2 or len(ys)!=2 or set(body)!={(x,y) for x in xs for y in ys}:
+      raise ValueError('nonrectangular '+label)
+    for a,b in zip(body,body[1:]+body[:1]):
+      if abs(a[0]-b[0])>1e-6 and abs(a[1]-b[1])>1e-6:
+        raise ValueError('nonrectangular '+label)
+    if not (xs[0]<xs[1] and ys[0]<ys[1]): raise ValueError('degenerate '+label)
+    return xs[0],ys[0],xs[1],ys[1]
+  h=finite(g['mesh_ft'])
+  if h<=0: raise ValueError('mesh size')
   N=int(round(stop/h))
   M=int(round(g['depth_ft']/h))
-  if N*h!=stop or M*h!=g['depth_ft'] or not 0<N*M<6000:raise ValueError('mesh extents')
+  if abs(N*h-stop)>1e-6 or abs(M*h-g['depth_ft'])>1e-6 or not 0<N*M<6000:
+    raise ValueError('mesh extents')
+  rings=g.get('rings_ft')
+  if not isinstance(rings,(list,tuple)) or not rings: raise ValueError('missing outer ring')
+  outer=corners(rings[0],'outer')
+  if any(abs(a-b)>1e-6 for a,b in zip(outer,(0.0,0.0,float(stop),float(g['depth_ft'])))):
+    raise ValueError('outer ring does not match mesh extents')
   holes=[]
-  for ring in g['rings_ft'][1:]:
-    x,y=zip(*ring)
-    if len(set(x))!=2 or len(set(y))!=2:raise ValueError('nonrectangular opening')
-    holes.append((min(x),min(y),max(x),max(y)))
+  for index,ring in enumerate(rings[1:],1):
+    l,b,r,t=corners(ring,'opening %d'%index)
+    if not (outer[0]-1e-6<=l and r<=outer[2]+1e-6 and outer[1]-1e-6<=b and t<=outer[3]+1e-6):
+      raise ValueError('opening outside outer ring')
+    for l2,b2,r2,t2 in holes:
+      if max(l,l2)<min(r,r2)-1e-9 and max(b,b2)<min(t,t2)-1e-9:
+        raise ValueError('overlapping openings')
+    holes.append((l,b,r,t))
+  zones={}
+  for name,rect in g.get('zones',{}).items():
+    if not isinstance(rect,(list,tuple)) or len(rect)!=4: raise ValueError('zone rectangle')
+    l,b,r,t=map(finite,rect)
+    if not (l<r and b<t): raise ValueError('degenerate zone')
+    if not (outer[0]-1e-6<=l and r<=outer[2]+1e-6 and outer[1]-1e-6<=b and t<=outer[3]+1e-6):
+      raise ValueError('zone outside outer ring')
+    zones[name]=(l,b,r,t)
+  if not zones: raise ValueError('missing zones')
   cells=[];zone=[]
   for j in range(M):
     for i in range(N):
       x,y=(i+.5)*h,(j+.5)*h
       if any(l<x<r and b<y<t for l,b,r,t in holes):continue
-      k,=[z for z,(l,b,r,t) in g['zones'].items() if l<=x<r and b<=y<t]
+      found=[z for z,(l,b,r,t) in zones.items() if l<=x<r and b<=y<t]
+      if len(found)!=1: raise ValueError('cell zone coverage')
       cells.append((i,j))
-      zone.append(k)
+      zone.append(found[0])
   nodes=sorted({(i+a,j+b) for i,j in cells for a,b in ((0,0),(1,0),(1,1),(0,1))})
   runs={}
-  for k,r in g['lines'].items():
-    (x,y),(u,v)=sorted(r['ends'])
-    if (x==u)==(y==v):raise ValueError('bar orientation')
-    # For orthogonal cut-outs, centre inclusion shifts each edge to the nearest mesh line.
-    i,j,m,n=[int(np.floor(w/h+.5)) for w in (x,y,min(u,stop),v)]
+  for k,r in g.get('lines',{}).items():
+    ends=r.get('ends') if isinstance(r,dict) else None
+    if not isinstance(ends,(list,tuple)) or len(ends)!=2:
+      raise ValueError('bar endpoints')
+    try:
+      pts=[(finite(p[0]),finite(p[1])) for p in ends]
+    except (TypeError,IndexError):
+      raise ValueError('bar endpoints') from None
+    (x,y),(u,v)=sorted(pts)
+    if (abs(x-u)<=1e-9)==(abs(y-v)<=1e-9):raise ValueError('bar orientation')
+    values=(x,y,min(u,stop),v)
+    if r.get('kind')!='opening' and any(abs(w/h-round(w/h))>1e-6 for w in (x,y,u,v)):
+      raise ValueError('off-grid member')
+    i,j,m,n=[int(round(w/h)) for w in values]
     if x>stop:runs[k]=[]
-    elif y==v:runs[k]=[((q,j),(q+1,j)) for q in range(i,m)]
+    elif abs(y-v)<=1e-9:runs[k]=[((q,j),(q+1,j)) for q in range(i,m)]
     else:runs[k]=[((i,q),(i,q+1)) for q in range(j,n)]
     if any(p not in nodes for seg in runs[k] for p in seg):raise ValueError('member intersects excluded cell')
   return dict(cells=cells,runs=runs,zones=np.array(zone),h=h,nodes=nodes,span=[stop,M*h])

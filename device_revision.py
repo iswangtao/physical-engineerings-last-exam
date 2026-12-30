@@ -64,7 +64,7 @@ def prepare(project, counts=None, evidence=None, unresolved=None, *, hatches=Non
     status += ". Dropped views "+", ".join(f"{s}/{v}" for s,v in lost)
   if withdrawn:
     status += f". Withdrawn manual units {sum(withdrawn.values())}"
-  if (lost or withdrawn or removed and (fragments is False or single is False)) and not reason:
+  if (lost or withdrawn or removed and (fields["fragments"] is False or fields["single"] is False)) and not reason:
     raise ValueError("estimate unchanged. Supply reason for scope reduction. "+status)
   history = old.get("reasons",())
   if reason is not None:
