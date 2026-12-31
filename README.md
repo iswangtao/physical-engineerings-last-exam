@@ -4,7 +4,7 @@ Engineering task harness for [Physical-Engineering’s Last Exam](https://www.ka
 
 ## Execution
 
-`submission.yaml` selects `google-cloud/gemini-3.8-flash` for evaluation. The evaluator starts `serve.py` on `$PORT` with its own model endpoint and credentials. `harness.py` is an equivalent entry point. `taskbridge.py` relays file reads, writes, commands and the task's MCP calls through the evaluator. No other model, web tool or external service is needed.
+`submission.yaml` selects `google-cloud/gemini-4-neon` for evaluation. The evaluator starts `serve.py` on `$PORT` with its own model endpoint and credentials. `harness.py` is an equivalent entry point. `taskbridge.py` relays file reads, writes, commands and the task's MCP calls through the evaluator. No other model, web tool or external service is needed.
 
 1. The agent inventories the project directory and reads the requested opening text. If that file repeats the brief byte for byte, the harness records the match. With a complete inventory it can spend the freed space on up to two relevant text records such as a change notice or schedule. Excerpts and first-column identifiers retain line references. The solver must verify dates, coverage and quantities against the originals. For a small set of drawings it can attach the sheets before the first model call. `record_reader.py` returns excerpts with page, line, paragraph or cell references. PDF text extraction uses Poppler when present. Spreadsheet formula caches can be stale.
 2. `workflow.py` groups tool failures by cause, retains the most recent drawing batches and identifies likely delivery paths from the brief. Image inputs follow the corresponding group of tool results. Context compaction keeps the original brief and recent observations.
